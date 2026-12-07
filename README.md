@@ -1,11 +1,103 @@
-# 外部アプリ・ツール
+# muOS Device Studio
 
-独自アプリとTask Toolkitスクリプトの回収先です。既存資産はローカル調査後に分類します。
+Windows PCからUSB経由でRG35XX Hを操作し、muOSのテーマ開発と実機検証を進めるツールです。PC上で本体の画面を見ながら操作し、キャプチャの色や画素差分を確認できます。
 
-開発対象は RG35XX H、OSの基準は Andromeda 2606.0 です。
+![Device Studioの現行モックGUI。接続状態、640×480の合成画面、キャプチャ操作、仮想コントローラーを表示](docs/device-studio-readme.png)
 
-GitHubでは開発資料と確認済みのソースをPublicで管理します。正式リリースは実機検証と品質確認を終えてから行います。認証情報、個人情報、ROM、BIOS、セーブデータ、ログ、実機バックアップ、端末固有の機密設定はローカルで管理します。第三者素材の登録前には、該当する版・素材の出所、再配布条件、クレジットを確認します。
+*現行GUIのモック画面です。表示内容はサンプルです。テーマ切替や状態復元のボタンはモック用です。*
 
-[追加タスクと依存関係](docs/task-inventory.md)
+## できること
 
-Windows GUI の設計、CLI レビュー、モック画面と実機検証計画は [Device Studio 開発記録](docs/device-studio-development.md) を参照。
+| 状況 | 機能 |
+| --- | --- |
+| **実機で確認済み** | USB接続・端末識別、640×480の画面・ライブ表示、9キーのGUIボタンとキーボード操作、PNG保存・連続取得、RGB・画素差分比較、適用中テーマ・テーマ一覧・設定の読み取り、読み取り中の停止とGUIでの切断・再接続、校正済みのCLI方向キー1遷移 |
+| **実機で未検証** | 入力中の強制停止やUSB切断時のキー解放、複数の実USB端末が接続された状態、下記以外の機種・OS・環境での互換性 |
+| **保留・対象外** | 標準UIによる実機テーマ切替は、起動・充電画像に影響する可能性があるため保留中です。端末への直接ファイル書き込み、テーマのインストール、BMP復元は対象外です。 |
+
+## 対象と準備
+
+- **対象端末** RG35XX H、muOS Andromeda 2606.0（ビルド db2a3bd0）、640×480。
+- **確認環境** Windows（ビルド26340、PowerShell）、Python 3.13.3、PySide6 6.12.1、Pillow 13.0.0、ADB 1.0.41（Platform-Tools 37.0.3）。他のWindows環境や依存バージョンの動作は保証していません。
+- **PCに用意するもの** Git、Python 3.13（pip付き）、USBデータケーブル。実機利用にはAndroid SDK Platform-ToolsのADBと、Windowsが対象端末を認識できるUSB環境が必要です。モックはADBなしで起動できます。
+
+### Windowsでセットアップ
+
+1. [Git](https://git-scm.com/download/win) と [Python](https://www.python.org/downloads/windows/) を用意します。実機も使う場合は [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools) を展開し、`adb.exe` の場所を控えます。
+2. PowerShellで以下を実行します。Python 3.13 をインストール済みで `py` が使えない場合は、仮想環境の作成行を `python -m venv local/.venv` に置き換えます。以降のコマンドはリポジトリのルートで実行してください。
+
+```powershell
+git clone --branch implementation-preparation https://github.com/enikumaah1988/muos-rg35xxh-toolkit.git
+Set-Location muos-rg35xxh-toolkit
+py -3.13 -m venv local/.venv
+$studioPython = ".\local\.venv\Scripts\python.exe"
+& $studioPython -m pip install "PySide6-Essentials==6.12.1" "Pillow==13.0.0"
+```
+
+## GUIの起動と基本操作
+
+```powershell
+# モックで画面と操作を試す
+& $studioPython -X utf8 tools/device-studio-gui.py --mode mock
+
+# 実機を読み取り専用で使う。ADBのパスは展開先に合わせて変更
+$studioAdb = "C:\platform-tools\adb.exe"
+& $studioPython -X utf8 tools/device-studio-gui.py --mode device --adb $studioAdb
+```
+
+1. 実機モードではRG35XX HをUSB接続し、**接続確認**を押します。`rg35xx-h` と本体の画面が表示されたら、必要に応じて**ライブ表示**をオンにします。
+2. キー操作も使う場合はGUIを閉じ、下記のコマンドで操作対象を明示して起動し、**接続確認**を押します。仮想コントローラーとキーボードの両方を使えます。
+3. 中断時は**操作停止**、再開時は**停止解除**、終了時は**切断**を押します。
+
+```powershell
+# 対象のRG35XX HだけをUSB接続した状態で実行
+$studioSerial = & $studioAdb -d get-serialno
+if ($LASTEXITCODE -ne 0 -or -not $studioSerial) { throw "USB端末を一意に確認できません" }
+& $studioPython -X utf8 tools/device-studio-gui.py --mode device --adb $studioAdb --serial $studioSerial --operate
+```
+
+| Windowsのキー | RG35XX H |
+| --- | --- |
+| ↑ ↓ ← → | 方向キー |
+| Z / X | A / B |
+| A / S | X / Y |
+| Esc | Menu |
+
+### 画面を保存・比較する
+
+- **PNG 保存**で原寸の画面を1枚保存します。**連続取得（5枚）**では1100 ms間隔で5枠を試行し、取得画像と枠ごとの結果を実機モードでは `local/device-data/` に保存します。
+- **比較元に設定**を押し、次の画面が表示されたら **RGB 比較**を押します。差分画素数と座標 `(0, 100)` のRGB値を確認できます。
+- **テーマ一覧を読む**では適用中のテーマと一覧、**設定を読む**では対応している設定項目を表示します。
+
+## CLIで使う
+
+以下は端末の識別、単発PNG、連続取得の例です。保存先には `local/device-data/` 内の未使用名を指定してください。
+
+```powershell
+& $studioPython -X utf8 tools/device-studio.py --adb $studioAdb identify
+& $studioPython -X utf8 tools/device-studio.py --adb $studioAdb screenshot local/device-data/screen.png
+& $studioPython -X utf8 tools/studio-workflow.py --adb $studioAdb capture-series local/device-data/series --count 5 --interval 1.1
+```
+
+短い自動操作では、現在のテーマ・描画条件で校正済みのプロファイルを指定します。次は `before` 画面から右キーを1回送り、`after` 画面を照合する例です。プロファイルの準備には [ワークフローガイド](docs/studio-workflow.md) を参照してください。
+
+```powershell
+& $studioPython -X utf8 tools/studio-workflow.py --adb $studioAdb --serial $studioSerial --operate press right --from-state before --to-state after --profile local/device-data/profile.json --out local/device-data/navigation
+```
+
+## トラブルシューティング
+
+| 症状 | 確認すること |
+| --- | --- |
+| GUIを起動できない | リポジトリのルートで `$studioPython` を使い、同じ仮想環境にライブラリを入れているか確認します。 |
+| 実機を検出できない | ADBのパス、データ通信対応ケーブル、USBドライバーを確認します。`& $studioAdb devices -l` で対象が `device` になるようにし、ほかのUSB端末を外します。 |
+| キーが効かない | GUIのフォーカス、`--serial` と `--operate`、接続・停止状態を確認します。画面が古い場合はライブ表示などで更新します。「状態不明」が表示された場合は読み取りで状態を確認します。 |
+| 保存や自動操作が失敗する | 保存先はGit管理外の `local/device-data/` に新規名で指定します。画面照合が失敗した場合は現在画面とプロファイルの適用条件を確認します。 |
+
+## 詳細情報とライセンス
+
+- [GUI・CLIの詳しい操作](docs/studio-integration.md)
+- [端末CLIと読み取り項目](docs/device-studio.md)
+- [画面校正と自動操作](docs/studio-workflow.md)
+- [操作許可と停止時の扱い](docs/studio-safety.md)
+
+現時点で、このリポジトリにプロジェクト全体のライセンスを定める `LICENSE` ファイルや明示的なライセンス宣言はありません。依存ソフトウェアの利用条件は各配布元で確認してください。
