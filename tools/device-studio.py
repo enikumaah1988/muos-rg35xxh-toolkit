@@ -19,6 +19,8 @@ SETTINGS = {
     "colour-mode": "/opt/muos/config/settings/colour/schedule_mode",
     "colour-sunrise": "/opt/muos/config/settings/colour/sunrise_temp",
     "colour-sunset": "/opt/muos/config/settings/colour/sunset_temp",
+    "colour-sunrise-time": "/opt/muos/config/settings/colour/sunrise_time",
+    "colour-sunset-time": "/opt/muos/config/settings/colour/sunset_time",
 }
 KEYS = ("up", "down", "left", "right", "a", "b", "x", "y", "menu")
 MARK = "__DEVICE_STUDIO_OK__"
@@ -76,6 +78,27 @@ class Studio:
             'exe=$(readlink "/proc/$1/exe"); case "$exe" in /opt/muos/*) ;; *) exit 1 ;; esac; '
             'test -S /run/muinput/remote.sock && '
             f'''trap '"$exe" --send "{key} 0"' EXIT; "$exe" --send "{key} 1" && sleep 0.12'''
+        )
+
+    @staticmethod
+    def validate_press(keys, hold_ms):
+        if not 1 <= len(keys) <= 3 or len(set(keys)) != len(keys) or any(key not in KEYS for key in keys):
+            raise ValueError("対応外または重複したキーです")
+        if not 30 <= hold_ms <= 1000:
+            raise ValueError("長押し時間は30〜1000msです")
+
+    def press(self, keys, hold_ms):
+        self.validate_press(keys, hold_ms)
+        down = shlex.quote("\n".join(f"{key} 1" for key in keys))
+        up = shlex.quote("\n".join(f"{key} 0" for key in keys))
+        # 同じデータグラムで押下し、正常終了・シグナル時の解放を登録する。
+        self.shell(
+            'set -- $(pidof muinput); [ "$#" -eq 1 ] || exit 1; '
+            'exe=$(readlink "/proc/$1/exe"); case "$exe" in /opt/muos/*) ;; *) exit 1 ;; esac; '
+            f'test -S /run/muinput/remote.sock && release={up} && '
+            "trap '\"$exe\" --send \"$release\"' EXIT && "
+            "trap 'exit 129' HUP && trap 'exit 130' INT && trap 'exit 143' TERM && "
+            f'"$exe" --send {down} && sleep {hold_ms / 1000:.3f}' 
         )
 
     def picker(self):
