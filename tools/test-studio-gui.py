@@ -3,12 +3,14 @@ import importlib.util
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, get_ident
+import time
 import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QRect, Qt
+from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
@@ -27,29 +29,44 @@ class GuiTest(unittest.TestCase):
         self.window.show()
         self.app.processEvents()
         self.addCleanup(self.window.close)
+        self.wait_idle()
+
+    def wait_for(self, predicate, seconds=5):
+        until = time.monotonic() + seconds
+        while not predicate() and time.monotonic() < until:
+            QTest.qWait(15)
+        self.assertTrue(predicate())
+
+    def wait_idle(self):
+        self.wait_for(lambda: self.window.pending is None)
 
     def test_keyboard_theme_and_restore(self):
         win = self.window
         initial = win.device.screenshot()
         win.save_state()
+        self.wait_idle()
         win.set_reference()
         QTest.keyClick(win, Qt.Key.Key_Down)
+        self.wait_idle()
         self.assertEqual(win.device.cursor, 1)
         win.theme.setCurrentText("Sample Light")
+        self.wait_idle()
         win.compare()
         self.assertNotIn("差分 0 /", win.result.text())
         win.restore_button.click()
+        self.wait_idle()
         self.assertEqual(win.device.screenshot(), initial)
         win.compare()
         self.assertIn("差分 0 /", win.result.text())
         win.scenario()
+        self.wait_idle()
         self.assertIn("シナリオ成功", win.log.toPlainText())
         self.assertEqual(win.device.screenshot(), initial)
 
     def test_capture_series_and_png(self):
         win = self.window
         win.series.click()
-        QTest.qWait(2400)
+        self.wait_idle()
         self.assertFalse(win.timer.isActive())
         self.assertEqual(len(win.frames), 5)
         self.assertTrue(win.series.isEnabled())
@@ -57,6 +74,7 @@ class GuiTest(unittest.TestCase):
             png = Path(directory) / "mock.png"
             with patch.object(gui.QFileDialog, "getSaveFileName", return_value=(str(png), "")):
                 win.save_png()
+                self.wait_idle()
             self.assertEqual(png.read_bytes(), win.device.screenshot())
 
 
@@ -75,9 +93,11 @@ class GuiTest(unittest.TestCase):
                     button = win.findChild(QPushButton, f"controller_{key}")
                     win.scroll.ensureWidgetVisible(button)
                     QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+                    self.wait_idle()
                     tap.assert_called_with(key)
                     tap.reset_mock()
                     QTest.keyClick(win, shortcut)
+                    self.wait_idle()
                     tap.assert_called_once_with(key)
                     tap.reset_mock()
 
@@ -87,6 +107,7 @@ class GuiTest(unittest.TestCase):
         with patch.object(win.device, "tap", side_effect=RuntimeError("mock failure")) as tap:
             button.click()
             button.click()
+            self.wait_idle()
             tap.assert_called_once_with("down")
         self.assertIn("モック操作を停止", win.log.toPlainText())
         self.assertTrue(win.isVisible())
@@ -115,6 +136,78 @@ class GuiTest(unittest.TestCase):
             viewport = win.scroll.viewport()
             self.assertTrue(viewport.rect().contains(button.mapTo(viewport, button.rect().center())),
                             button.text())
+
+
+    def test_busy_live_read_drops_input_and_keeps_qt_responsive(self):
+        win = self.window
+        entered, release = Event(), Event()
+        original = win.device.screenshot
+        qt_thread = get_ident()
+        worker_threads = []
+        qt_ticks = []
+
+        def slow_capture():
+            worker_threads.append(get_ident())
+            entered.set()
+            release.wait(2)
+            return original()
+
+        with patch.object(win.device, "screenshot", side_effect=slow_capture), patch.object(
+            win.device, "tap", wraps=win.device.tap
+        ) as tap:
+            try:
+                win.live_frame()
+                self.wait_for(entered.is_set)
+                QTimer.singleShot(0, lambda: qt_ticks.append(get_ident()))
+                win.tap("down")
+                win.live_frame()
+                self.wait_for(lambda: bool(qt_ticks))
+                tap.assert_not_called()
+                self.assertEqual(qt_ticks, [qt_thread])
+                self.assertEqual(len(worker_threads), 1)
+                self.assertNotEqual(worker_threads[0], qt_thread)
+            finally:
+                release.set()
+                self.wait_idle()
+            tap.assert_not_called()
+
+    def test_close_waits_for_cancelled_input_and_preserves_unknown_state(self):
+        win = self.window
+        entered, release = Event(), Event()
+        applied = win.device.tap
+
+        def slow_tap(key):
+            applied(key)
+            entered.set()
+            release.wait(2)
+
+        with patch.object(win.device, "tap", side_effect=slow_tap) as tap:
+            try:
+                win.tap("down")
+                self.wait_for(entered.is_set)
+                win.close()
+                self.assertTrue(win.isVisible())
+                self.assertTrue(win.service.cancelled.is_set())
+                win.tap("a")
+                tap.assert_called_once_with("down")
+            finally:
+                release.set()
+                self.wait_idle()
+            self.assertFalse(win.isVisible())
+            self.assertEqual(win.operations.state.read()["pending"]["status"], "state_unknown")
+            tap.assert_called_once_with("down")
+
+    def test_disconnected_device_has_no_sample_value_or_mutation(self):
+        from studio_service import Input
+        disconnected = gui.StudioWindow(None)
+        self.addCleanup(disconnected.close)
+        disconnected.show()
+        self.app.processEvents()
+        self.assertFalse(disconnected.theme.isEnabled())
+        self.assertEqual(disconnected.theme.count(), 0)
+        self.assertFalse(disconnected.restore_button.isEnabled())
+        self.assertIn("未接続", disconnected.safety_label.text())
+        self.assertEqual(disconnected.service.execute(Input(("a",), "0" * 64)).code, "disconnected")
 
 
 if __name__ == "__main__":

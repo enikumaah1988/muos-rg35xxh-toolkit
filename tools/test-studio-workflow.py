@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from PIL import Image
+from studio_safety import Operations, SafetyState
 
 spec = importlib.util.spec_from_file_location("workflow", Path(__file__).with_name("studio-workflow.py"))
 flow = importlib.util.module_from_spec(spec)
@@ -72,7 +73,7 @@ def profile(device):
 
 
 def workflow(device, plan):
-    operations = flow.studio.Operations(device, flow.studio.SafetyState(), authorised=True, simulated=True)
+    operations = Operations(device, SafetyState(), authorised=True, simulated=True)
     return flow.Flow(device, plan, operations)
 
 

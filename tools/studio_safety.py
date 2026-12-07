@@ -43,7 +43,7 @@ class SafetyState:
     def __init__(self, path=None, *, repository=None):
         self.path = path
         self.repository = repository
-        self.memory = {"version": 2, "pending": None, "mono": None, "last_recovery": None}
+        self.memory = {"version": 3, "pending": None, "mono": None, "last_recovery": None}
 
     @classmethod
     def for_device(cls, serial):
@@ -62,7 +62,12 @@ class SafetyState:
             return self.memory.copy()
         if isinstance(data, dict) and data.get("version") == 1 and set(data) == {"version", "pending", "mono"}:
             data = {**self.memory, "pending": data["pending"]}
-        if (not isinstance(data, dict) or data.get("version") != 2
+        if isinstance(data, dict) and data.get("version") == 2 and set(data) == set(self.memory):
+            data["version"] = 3
+            for record in (data["pending"], data["mono"]):
+                if isinstance(record, dict) and record.get("environment") is not None:
+                    record["identity"] = restoration_identity(record.pop("environment"))
+        if (not isinstance(data, dict) or data.get("version") != 3
                 or set(data) != set(self.memory)
                 or (data["pending"] is not None and not isinstance(data["pending"], dict))
                 or (data["mono"] is not None and not isinstance(data["mono"], dict))):
@@ -93,15 +98,26 @@ class SafetyState:
             temporary.unlink(missing_ok=True)
 
 
-def environment_identity(value):
-    fields = {"board", "os", "build", "storage", "language"}
-    if (not isinstance(value, dict) or set(value) != fields | {"display"}
-            or any(not isinstance(value[key], str) or not value[key].strip() for key in fields)
-            or not isinstance(value["display"], dict) or not value["display"]
+def restoration_identity(value):
+    fields = {"board", "os", "build", "storage"}
+    if (not isinstance(value, dict) or not fields <= value.keys()
+            or any(not isinstance(value[key], str) or not value[key].strip() for key in fields)):
+        raise StudioError("environment_unknown", "端末・OS・ストレージを検証できません")
+    return {key: value[key] for key in fields}
+
+
+def drawing_conditions(value):
+    if (not isinstance(value, dict) or not isinstance(value.get("language"), str)
+            or not value["language"].strip()
+            or not isinstance(value.get("display"), dict) or not value["display"]
             or any(not isinstance(key, str) or not key.strip() or not isinstance(setting, str)
                    or not setting.strip() for key, setting in value["display"].items())):
-        raise StudioError("environment_unknown", "端末環境を検証できません")
-    return value
+        raise StudioError("environment_unknown", "言語・表示条件を検証できません")
+    return {"language": value["language"], "display": value["display"]}
+
+
+def environment_identity(value):
+    return {**restoration_identity(value), **drawing_conditions(value)}
 
 
 def sha256_value(value):
@@ -115,9 +131,9 @@ class Operations:
         self.backend, self.state, self.authorised = backend, state, authorised
         self.simulated = simulated
 
-    def live_environment(self):
+    def live_identity(self):
         board = self.backend.identify()
-        environment = environment_identity(self.backend.environment())
+        environment = restoration_identity(self.backend.environment())
         if environment["board"] != board:
             raise StudioError("environment_mismatch", "端末の機種情報が一致しません")
         return environment
@@ -130,12 +146,12 @@ class Operations:
         mono = data["mono"]
         if not mono or (boot_baseline is not None and mono["baseline"] != boot_baseline):
             raise StudioError("mono_unverified", "MONO の保全・独立復元確認が必要です")
-        environment = self.live_environment()
+        environment = self.live_identity()
         try:
             manifest_matches = digest(Path(mono["manifest_path"]).read_bytes()) == mono["baseline"]["manifest_sha256"]
         except FileNotFoundError:
             manifest_matches = False
-        if (not manifest_matches or mono["environment"] != environment
+        if (not manifest_matches or mono["identity"] != environment
                 or mono["device"] != digest(self.backend.serial.encode())):
             data["mono"] = None
             self.state.write(data)
@@ -162,20 +178,28 @@ class Operations:
     @contextmanager
     def operation(self, risk, *, data, details=None):
         pending = {"risk": risk, "id": uuid4().hex, "details": details, "status": "state_unknown",
-                   "environment": None if self.simulated else data["mono"]["environment"]}
+                   "identity": None if self.simulated else data["mono"]["identity"]}
         data["pending"] = pending
         self.state.write(data)
         yield lambda: self.state.write(data)
         data["pending"] = None
         self.state.write(data)
 
-    def manual(self, action, screen):
+    def manual(self, action, screen, *, check=None):
         data = self.ready()
         if digest(self.backend.screenshot()) != screen or digest(self.backend.screenshot()) != screen:
             raise StudioError("stale_screen", "確認した画面と現在画面が一致しません")
+        if check is not None:
+            check()
         with self.operation("manual", data=data):
+            if check is not None:
+                check()
             action()
+            if check is not None:
+                check()
             self.backend.screenshot()
+            if check is not None:
+                check()
 
     def automatic(self, action, *, recognise_source, verify_destination, check=None):
         data = self.ready()
@@ -198,13 +222,13 @@ class Operations:
         data = self.state.read()
         if data["pending"] is not None:
             raise StudioError("approval_unavailable", "保全確認を登録できません")
-        environment = self.live_environment()
-        if (recovery_record["environment"] != environment or observe() != baseline["files"]
-                or observe() != baseline["files"] or self.live_environment() != environment
+        environment = self.live_identity()
+        if (restoration_identity(recovery_record["environment"]) != environment or observe() != baseline["files"]
+                or observe() != baseline["files"] or self.live_identity() != environment
                 or digest(manifest.read_bytes()) != baseline["manifest_sha256"]):
             raise StudioError("baseline_mismatch", "対象環境または保全データが一致しません")
         data["mono"] = {"baseline": baseline, "recovery_record": recovery_record["sha256"],
-                        "theme_id": recovery_record["theme_id"], "environment": environment,
+                        "theme_id": recovery_record["theme_id"], "identity": environment,
                         "manifest_path": str(manifest.resolve()),
                         "device": digest(self.backend.serial.encode())}
         self.state.write(data)
@@ -226,8 +250,8 @@ class Operations:
         if confirmation != inspection["confirmation"]:
             raise StudioError("reconciliation_mismatch", "再照合結果が一致しません")
         if not self.simulated:
-            expected = inspection["pending"].get("environment")
-            if expected is None or self.live_environment() != expected:
+            expected = inspection["pending"].get("identity")
+            if expected is None or self.live_identity() != expected:
                 raise StudioError("environment_mismatch", "中断時の端末環境を確認できません")
         return inspection
 
@@ -283,7 +307,7 @@ class Operations:
             raise StudioError("recovery_not_approved", "復旧専用操作の再承認が必要です")
         if not self.simulated:
             self.require_approval(data, baseline)
-            if data["mono"]["environment"] != pending.get("environment"):
+            if data["mono"]["identity"] != pending.get("identity"):
                 raise StudioError("environment_mismatch", "中断時の端末環境を確認できません")
         hashes = self.restore_hashes(self.inspect(observe)["observed"])
         if hashes != pending.get("approved_hashes"):

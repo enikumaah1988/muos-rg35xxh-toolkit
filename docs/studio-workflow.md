@@ -11,9 +11,9 @@
 - JSONの `region` は左上・右下の4座標。 `states` は画面名をキーに `{"hashes": ["<画面のSHA-256>"]}` を定義する。 `themes` はテーマ名を、 `scenarios` はシナリオ名をキーに、各 `{"start": "<開始画面>", "steps": [...]}` を定義する。キー操作の各ステップは `{"from":"<画面>", "to":"<次画面>", "keys":["down"]}`。標準テーマ一覧を開く最初のステップは `keys` の代わりに `"action":"open-picker"` を指定できる。選択済み項目と標準の決定キーを含め、初回にプロファイルを目視で校正する。
 - `studio-workflow.py --serial <ADB-ID> --operate select-theme RETRO --profile local/device-data/profile.json --out local/device-data/result-retro`。名前で校正済みのルートを選び、標準UIで切替後に選択値を照合する。MONOも同様に別ルートを定義する。任意の未登録テーマ、別言語、異なる表示設定への汎用文字認識は実装外。
 - `scenario R06` は同じ実行方式で画面を自動遷移する。 `press a x --hold-ms 600 --from-state <画面> --to-state <画面> --profile <JSON> --out local/device-data/press-result` は同時押し・長押しを行う。保持時間は30〜1000ms、同時は3キーまで。押下を1データグラムにまとめ、終了時に解放する。ADBが応答しないときに追加入力や再送をしない。露出・液晶観測や実機の解放挙動は別途検証する。
-- `capture-series local/device-data/series --count 10 --interval 0.5` は画像・UTC時刻・SHA-256を逐次保存する。 `metrics <PNG> <4座標> --rgb 232 232 232` は支配色と一致画素の右端xを表示する。欠け判定は背景と前後画像も含めて確認し、一致画素だけで合否を決めない。
+- `capture-series local/device-data/series --count 10 --interval 0.5` は画像とUTC時刻・SHA-256を逐次保存する。単調時計の初回時刻を基準に予定スロットを固定し、`frames.jsonl` に予定時刻、遅延、処理時間、欠落を記録する。期限を過ぎたスロットを詰めて取得しない。 `metrics <PNG> <4座標> --rgb 232 232 232` は支配色と一致画素の右端xを表示する。欠け判定は背景と前後画像も含めて確認し、一致画素だけで合否を決めない。
 
-実機自動操作に使えるのは `profile_version: 1` のプロファイル。 `applicability.environment` は承認・実測と同じ機種、OS、ビルド、SD 識別情報、言語、表示条件を指定する。 `baseline_theme_id` は承認の基準テーマ識別子、`start_active_sha256` はシナリオ開始時の active の生バイト列の SHA-256、`resolution` は `[640, 480]` を指定する。校正コマンドはマニフェストの `applicability` をコピーし、RGB 完全一致方式と ROI・署名一覧のハッシュを `calibration` に記録する。条件が不明・不一致の場合は自動操作を拒否する。
+実機自動操作に使えるのは `profile_version: 1` のプロファイル。 `applicability.environment` は承認対象と同じ機種、OS、ビルド、SD 識別情報と、実測した言語・表示条件を指定する。 `baseline_theme_id` は承認の基準テーマ識別子、`start_active_sha256` はシナリオ開始時の active の生バイト列の SHA-256、`resolution` は `[640, 480]` を指定する。校正コマンドはマニフェストの `applicability` をコピーし、RGB 完全一致方式と ROI・署名一覧のハッシュを `calibration` に記録する。条件が不明・不一致の場合は自動操作を拒否する。各遷移で指定した開始・到達画面に加えて `active` を照合する。テーマ変更を伴うステップには `from_active_sha256` と `to_active_sha256` を両方記載する。省略したステップは従前の `active` を期待する。前ステップの到達値と次ステップの開始値が連続しない定義は実行前に拒否する。
 
 `--timeout` は1遷移の全体予算で、既定は3秒。毎回の ADB 呼び出しには残り時間と45秒の短い方を渡し、期限後の応答は破棄する。入力開始後の期限切れや Ctrl+C は状態不明として保持する。画面取得だけが残り時間内に再試行され、入力の再送は行わない。シナリオ前後の証跡取得は操作ごとの ADB 上限を使う。
 

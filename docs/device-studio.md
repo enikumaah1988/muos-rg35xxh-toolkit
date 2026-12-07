@@ -31,3 +31,5 @@ python tools/device-studio.py --serial <ADB-ID> --operate restore-boot local/dev
 `catalogue-preview.py` は外部バックエンドの結果を受け取り、新規PC出力先にだけ試作ファイルを生成します。日本語 `ja-JP → ja → jp` を優先し、英語を代替とします。Andromedaのコンテンツ詳細読出しに合わせ `catalogue/<機種>/text/<項目>.txt` をUTF-8で作成し、画像は `box/<項目>.png` に配置できます。新規出力先が必要で、共有Catalogueへ接続しません。導入済みScrappyの実API、認証、日本語の取得率、複数アプリの上書き競合は未検証です。
 
 `python tools/test-offline-tools.py` の9件がPASS。端末の選択異常、ボード不一致、PNG寸法、キー許可リスト、テーマ選択を開く標準処理、保全・競合拒否・固定BMPへの置換コマンドのモック、架空バックエンドの日本語優先・代替・異常応答を含みます。実機のUSB識別・スクリーンショット・テーマ選択・復元成功、R11などの操作は未確認。正本のテーマ資産は各テーマ、共有設定と復元方針はPersonal Config、同期はCloud Syncが担当します。
+
+Windows GUI と実機情報取得の準備は [共通操作サービスと GUI](studio-integration.md) を参照。

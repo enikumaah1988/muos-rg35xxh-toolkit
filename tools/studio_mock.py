@@ -2,6 +2,7 @@
 from io import BytesIO
 
 from PIL import Image, ImageDraw
+from studio_safety import digest
 
 
 class MockDevice:
@@ -21,6 +22,10 @@ class MockDevice:
         if key in ("up", "down", "left", "right"):
             self.cursor = (self.cursor + (-1 if key in ("up", "left") else 1)) % 3
 
+    def press(self, keys, hold_ms):
+        for key in keys:
+            self.tap(key)
+
     def select_theme(self, theme):
         if theme not in self.themes:
             raise ValueError("未対応のテーマ")
@@ -28,6 +33,9 @@ class MockDevice:
 
     def snapshot(self):
         return self.theme, self.cursor
+
+    def observe_recovery(self, _pending):
+        return {"screen": digest(self.screenshot()), "active": digest(self.theme.encode("utf-8"))}
 
     def restore(self, snapshot):
         theme, cursor = snapshot

@@ -1,9 +1,10 @@
 """状態不明・復元ジャーナルを合成データだけで検証する。"""
 import base64
+from contextlib import redirect_stdout
 from contextlib import nullcontext
 from copy import deepcopy
 import importlib.util
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -149,8 +150,11 @@ class SafetyTest(unittest.TestCase):
             "--screen-sha256", digest(self.mock.screenshot())
         ]):
             self.mock.serial = "synthetic"
-            with self.assertRaisesRegex(StudioError, "MONO"):
+            output = StringIO()
+            with redirect_stdout(output), self.assertRaises(SystemExit) as error:
                 studio.main()
+            self.assertEqual(error.exception.code, 1)
+            self.assertEqual(json.loads(output.getvalue())["code"], "mono_unverified")
         route = {"region": [0, 40, 640, 430], "states": {"home": {
             "hashes": [workflow.image_hash(self.mock.screenshot(), (0, 40, 640, 430))]
         }}}
@@ -234,7 +238,7 @@ from studio_safety import Operations, SafetyState, digest
 class Backend(MockDevice):
     serial = "synthetic"
     def environment(self):
-        return SafetyState(Path(sys.argv[2])).read()["mono"]["environment"]
+        return SafetyState(Path(sys.argv[2])).read()["mono"]["identity"]
     def identify(self):
         return "rg35xx-h"
 device = Backend()
@@ -427,9 +431,62 @@ with Operations(None, state, authorised=True).resume_boot(state.read()):
         with self.assertRaises(StudioError):
             self.operations.ready()
 
+    def test_display_changes_keep_approval_but_reject_old_profile(self):
+        self.approve_mock()
+        profile = calibrated_route(self.mock)
+        self.mock.conditions.update(language="en", display={"font": "different"})
+        self.assertIsNotNone(self.operations.ready()["mono"])
+        flow = workflow.Flow(self.mock, profile, self.operations)
+        self.mock.press = Mock()
+        with self.assertRaises(StudioError) as error:
+            flow.transition({"from": "home", "to": "home", "keys": ["a"]}, self.root, 1)
+        self.assertEqual(error.exception.code, "profile_mismatch")
+        self.mock.press.assert_not_called()
+        self.assertIsNotNone(self.operations.state.read()["mono"])
+
+    def test_v2_migration_preserves_restore_journal_and_drawing_change_allows_recovery(self):
+        device, source, service = self.partial_restore()
+        data = service.state.read()
+        original = deepcopy(data["pending"])
+        data["version"] = 2
+        for record in (data["pending"], data["mono"]):
+            del record["identity"]
+            record["environment"] = deepcopy(ENVIRONMENT)
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(service.state.read()["pending"], original)
+        with patch.object(device, "environment", return_value={**ENVIRONMENT, "language": "en",
+                                                               "display": {"font": "changed"}}):
+            inspection = service.inspect(device.observe_recovery)
+            self.assertEqual(service.acknowledge(inspection["confirmation"], device.observe_recovery), "recovery_only")
+            device.recover_boot(source, service)
+            final = service.inspect(device.observe_recovery)
+            self.assertEqual(final["pending"]["id"], original["id"])
+            self.assertEqual(service.acknowledge(final["confirmation"], device.observe_recovery), "ready")
+
+    def test_theme_transition_checks_active_and_stops_before_second_input(self):
+        self.approve_mock()
+        profile = calibrated_route(self.mock)
+        initial = profile["applicability"]["start_active_sha256"]
+        changed = digest(b"expected theme")
+        edges = [
+            {"from": "home", "to": "home", "keys": ["a"],
+             "from_active_sha256": initial, "to_active_sha256": changed},
+            {"from": "home", "to": "home", "keys": ["b"],
+             "from_active_sha256": changed, "to_active_sha256": changed},
+        ]
+        self.mock.press = Mock(side_effect=lambda *_: setattr(self.mock, "active", b"unexpected theme"))
+        flow = workflow.Flow(self.mock, profile, self.operations)
+        with patch.object(flow, "record"), self.assertRaises(StudioError) as error:
+            flow.sequence("home", edges, self.root / "evidence")
+        self.assertEqual(error.exception.code, "theme_mismatch")
+        self.mock.press.assert_called_once_with(["a"], 120)
+        self.assertEqual(flow.confirmed_steps, 0)
+        self.assertIsNotNone(self.operations.state.read()["pending"])
+
     def test_profile_refuses_environment_theme_version_and_calibration_mismatch(self):
         self.approve_mock()
-        for case in ("build", "language", "display", "version", "theme_id", "active", "resolution", "calibration"):
+        for case in ("build", "language", "display", "version", "theme_id", "active", "resolution",
+                     "calibration", "null"):
             with self.subTest(case=case):
                 profile = calibrated_route(self.mock)
                 applicability = profile["applicability"]
@@ -443,8 +500,10 @@ with Operations(None, state, authorised=True).resume_boot(state.read()):
                     applicability["start_active_sha256"] = "0" * 64
                 elif case == "resolution":
                     applicability["resolution"] = [320, 240]
-                else:
+                elif case == "calibration":
                     profile["calibration"]["signatures_sha256"] = "0" * 64
+                else:
+                    profile["applicability"] = None
                 self.mock.press = Mock()
                 flow = workflow.Flow(self.mock, profile, self.operations)
                 edge = {"from": "home", "to": "home", "keys": ["a"]}

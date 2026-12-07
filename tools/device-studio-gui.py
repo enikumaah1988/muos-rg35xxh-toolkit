@@ -1,31 +1,51 @@
-"""Device Studio のモック GUI。"""
+"""Device Studio の Windows GUI。"""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 import sys
+from uuid import uuid4
 
 from PIL import Image, ImageChops
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout,
     QLabel, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from studio_mock import MockDevice
-from studio_safety import Operations, SafetyState, digest
+from studio_io import REPOSITORY
+from studio_safety import digest
+from studio_service import (
+    Backup, CaptureSeries, Input, Read, ReadKind, Recovery, RecoveryKind, Scenario,
+    Stop, StudioService, Theme,
+)
 
 
 class StudioWindow(QWidget):
     def __init__(self, device):
         super().__init__()
         self.device = device
-        self.operations = Operations(device, SafetyState(), authorised=True, simulated=True)
-        self.backup = None
+        self.service = StudioService(device, simulated=device is not None)
+        self.operations = self.service.operations
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="studio-device")
+        self.pending = None
+        self.callback = None
+        self.closing = False
+        self.safety = "disconnected" if device is None else "ready"
+        self.frame = None
+        self.backup = False
         self.reference = None
         self.frames = []
+        self.current_theme = None
+        self.previous_theme = None
+        self.mutation_widgets = []
+        self.read_widgets = []
+        self.poller = QTimer(self, interval=15)
+        self.poller.timeout.connect(self.poll_worker)
         self.timer = QTimer(self, interval=500)
-        self.timer.timeout.connect(self.capture_frame)
+        self.timer.timeout.connect(self.live_frame)
         self.setWindowTitle("muOS Device Studio")
         self.setStyleSheet("""
             QWidget { background: #111b26; color: #e8f0f8; font-size: 14px; }
@@ -40,6 +60,14 @@ class StudioWindow(QWidget):
         """)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
+        toolbar = QHBoxLayout()
+        outer.addLayout(toolbar)
+        self.safety_label = QLabel()
+        toolbar.addWidget(self.safety_label, 1)
+        self.stop_button = self.button("操作停止", self.stop)
+        toolbar.addWidget(self.stop_button)
+        self.resume_button = self.button("停止解除", self.resume)
+        toolbar.addWidget(self.resume_button)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         outer.addWidget(self.scroll)
@@ -50,9 +78,13 @@ class StudioWindow(QWidget):
         title = QLabel("muOS Device Studio")
         title.setStyleSheet("font-size: 26px; font-weight: 700;")
         root.addWidget(title)
-        status = QLabel("モックモード ｜ USB 未接続 ｜ RG35XX H / Andromeda 2606.0（想定）")
+        device_group, device_layout = self.group("Device / 端末")
+        root.addWidget(device_group)
+        status = QLabel("モックモード ｜ USB 未接続 ｜ 合成データ" if device is not None else
+                        "実機モード ｜ 未接続 ｜ 環境情報未取得")
+        status.setWordWrap(True)
         status.setStyleSheet("color: #9af1dc; padding-bottom: 8px;")
-        root.addWidget(status)
+        device_layout.addWidget(status)
 
         columns = QHBoxLayout()
         root.addLayout(columns, 1)
@@ -60,22 +92,31 @@ class StudioWindow(QWidget):
         columns.addLayout(left, 5)
         columns.addLayout(right, 3)
 
-        screen, screen_layout = self.group("シミュレーター画面")
+        screen, screen_layout = self.group("Control / 画面")
         left.addWidget(screen, 1)
         self.canvas = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
         self.canvas.setMinimumSize(320, 240)
         self.canvas.installEventFilter(self)
         self.canvas.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         screen_layout.addWidget(self.canvas, 1)
-        capture, capture_layout = self.group("キャプチャ")
+        capture, capture_layout = self.group("Inspector / キャプチャ")
         left.addWidget(capture)
         row = QHBoxLayout()
         capture_layout.addLayout(row)
-        row.addWidget(self.button("PNG 保存", self.save_png))
+        save = self.button("PNG 保存", self.save_png)
+        row.addWidget(save)
+        self.read_widgets.append(save)
         self.series = self.button("連続取得（5 枚）", self.start_series)
         row.addWidget(self.series)
-        row.addWidget(self.button("比較元に設定", self.set_reference))
-        row.addWidget(self.button("RGB 比較", self.compare))
+        self.read_widgets.append(self.series)
+        self.reference_button = self.button("比較元に設定", self.set_reference)
+        self.compare_button = self.button("RGB 比較", self.compare)
+        row.addWidget(self.reference_button)
+        row.addWidget(self.compare_button)
+        self.read_widgets.extend((self.reference_button, self.compare_button))
+        self.live = QCheckBox("ライブ表示")
+        self.live.toggled.connect(lambda enabled: self.timer.start() if enabled else self.timer.stop())
+        capture_layout.addWidget(self.live)
         self.result = QLabel("比較元を設定すると、画面全体の差分を計測できます。")
         self.result.setWordWrap(True)
         capture_layout.addWidget(self.result)
@@ -97,39 +138,51 @@ class StudioWindow(QWidget):
             button.setObjectName(f"controller_{key}")
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             grid.addWidget(button, y, x)
+            self.mutation_widgets.append(button)
             shortcut = QShortcut(QKeySequence(binding), self)
             shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
             shortcut.setAutoRepeat(False)
             shortcut.activated.connect(send)
         control_layout.addWidget(QLabel("方向キー / Z・X・A・S / Esc"))
 
-        settings, settings_layout = self.group("テーマと設定")
+        settings, settings_layout = self.group("Theme / テーマ")
         right.addWidget(settings)
         self.theme = QComboBox()
-        self.theme.addItems(device.themes)
-        self.theme.setCurrentText(device.theme)
         self.theme.currentTextChanged.connect(self.select_theme)
         settings_layout.addWidget(self.theme)
-        settings_layout.addWidget(QLabel("色温度  6500 K ｜ 明るさ  70%（固定のサンプル値）"))
+        self.rollback = self.button("前のテーマに戻す", self.rollback_theme)
+        settings_layout.addWidget(self.rollback)
+        self.mutation_widgets.extend((self.theme, self.rollback))
 
-        recovery, recovery_layout = self.group("バックアップと検証")
+        recovery, recovery_layout = self.group("Recovery / 保全と復旧")
         right.addWidget(recovery)
         row = QHBoxLayout()
         recovery_layout.addLayout(row)
-        row.addWidget(self.button("状態を保存", self.save_state))
+        save_state = self.button("状態を保存", self.save_state)
+        row.addWidget(save_state)
+        self.read_widgets.append(save_state)
         self.restore_button = self.button("状態を復元", self.restore)
         self.restore_button.setEnabled(False)
         row.addWidget(self.restore_button)
-        recovery_layout.addWidget(self.button("シナリオ実行：入力と復元", self.scenario))
+        scenario = self.button("シナリオ実行（入力・復元）", self.scenario)
+        recovery_layout.addWidget(scenario)
+        self.mutation_widgets.extend((self.restore_button, scenario))
 
-        log, log_layout = self.group("操作ログ")
+        log, log_layout = self.group("Logs / 操作ログ")
         right.addWidget(log, 1)
         self.log = QPlainTextEdit(readOnly=True)
         self.log.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.log.setMinimumHeight(75)
         self.log.document().setMaximumBlockCount(100)
         log_layout.addWidget(self.log)
-        self.note("モックセッション開始")
+        evidence = self.button("画面と操作証跡を保存", self.save_evidence)
+        log_layout.addWidget(evidence)
+        self.read_widgets.append(evidence)
+        self.update_controls()
+        if device is not None:
+            self.submit(Read(ReadKind.STATUS), self.populate)
+        else:
+            self.note("実機は未接続です。環境取得の確認を待っています。")
 
     def fit_to_work_area(self, available=None):
         available = self.screen().availableGeometry() if available is None else available
@@ -163,70 +216,144 @@ class StudioWindow(QWidget):
         self.log.appendPlainText(text)
 
     def show_frame(self):
+        if self.frame is None:
+            self.canvas.setText("画面未取得")
+            return
         pixmap = QPixmap()
-        pixmap.loadFromData(self.device.screenshot())
+        pixmap.loadFromData(self.frame)
         self.canvas.setPixmap(pixmap.scaled(self.canvas.size(), Qt.AspectRatioMode.KeepAspectRatio,
                                             Qt.TransformationMode.SmoothTransformation))
 
-    def manual(self, action):
-        try:
-            self.operations.manual(action, digest(self.device.screenshot()))
-        except (OSError, RuntimeError, ValueError):
-            self.note("モック操作を停止しました。状態を確認してください")
+    def update_controls(self):
+        stopped = self.service.cancelled.is_set()
+        idle = self.pending is None and not self.closing
+        connected = self.device is not None
+        writable = idle and connected and not stopped and self.safety == "ready"
+        for widget in self.mutation_widgets:
+            widget.setEnabled(writable)
+        for widget in self.read_widgets:
+            widget.setEnabled(idle and connected and not stopped)
+        self.restore_button.setEnabled(writable and self.backup)
+        self.rollback.setEnabled(writable and self.previous_theme is not None)
+        self.stop_button.setEnabled(connected and not stopped)
+        self.resume_button.setEnabled(connected and idle and stopped)
+        self.live.setEnabled(connected and not stopped and not self.closing)
+        labels = {"ready": "操作可能", "state_unknown": "状態不明・入力禁止",
+                  "recovery_only": "復旧専用", "disconnected": "未接続",
+                  "read_only": "読み取り専用", "state_unavailable": "台帳の状態を確認できません"}
+        status = labels.get(self.safety, self.safety)
+        busy = " ｜ 処理中" if not idle else ""
+        stop = " ｜ 停止要求済み" if stopped else ""
+        self.safety_label.setText(f"安全状態　{status}{busy}{stop}")
+
+    def submit(self, request, callback=None):
+        if self.pending is not None or self.closing or self.service.cancelled.is_set():
             return False
-        self.show_frame()
+        self.callback = callback
+        self.pending = self.worker.submit(self.service.execute, request)
+        self.update_controls()
+        self.poller.start()
         return True
 
-    def tap(self, key):
-        if self.manual(lambda: self.device.tap(key)):
-            self.note(f"入力: {key}")
-
-    def select_theme(self, theme):
-        if self.manual(lambda: self.device.select_theme(theme)):
-            self.note(f"テーマを照合: {self.device.theme}")
+    def poll_worker(self):
+        if self.pending is None or not self.pending.done():
+            return
+        future, callback = self.pending, self.callback
+        self.pending = self.callback = None
+        self.poller.stop()
+        try:
+            result = future.result()
+        except Exception:
+            self.safety = "state_unavailable"
+            self.note("端末ワーカーで予期しないエラー")
+            self.stop()
         else:
-            self.sync_theme()
+            self.safety = result.safety
+            if result.frame is not None:
+                self.frame = result.frame
+                self.show_frame()
+            if not result.ok:
+                self.note(f"モック操作を停止しました [{result.code}] {result.run_id[:8]}")
+                self.sync_theme()
+            else:
+                if callback is not None:
+                    callback(result)
+                if callback != self.silent_frame:
+                    self.note(f"{result.operation} 完了 [{result.code}] {result.run_id[:8]}"
+                              f" ｜ 確認 {result.confirmed_steps} 件 ｜ {result.elapsed_ms} ms")
+        self.update_controls()
+        if self.closing:
+            self.close()
 
-    def sync_theme(self):
+    def populate(self, result):
+        self.current_theme = result.value["theme"]
         blocked = self.theme.blockSignals(True)
         try:
-            self.theme.setCurrentText(self.device.theme)
+            self.theme.addItems(result.value["themes"])
+            self.theme.setCurrentText(self.current_theme)
         finally:
             self.theme.blockSignals(blocked)
+
+    def sync_theme(self):
+        if self.current_theme is None:
+            return
+        blocked = self.theme.blockSignals(True)
+        try:
+            self.theme.setCurrentText(self.current_theme)
+        finally:
+            self.theme.blockSignals(blocked)
+
+    def tap(self, key):
+        if self.frame is not None and self.safety == "ready":
+            self.submit(Input((key,), digest(self.frame)), lambda _: self.note(f"入力: {key}"))
+
+    def select_theme(self, theme):
+        if self.frame is None or self.safety != "ready":
+            return
+        if not self.submit(Theme(name=theme, screen_sha256=digest(self.frame)), self.theme_applied):
+            self.sync_theme()
+
+    def theme_applied(self, result):
+        if self.current_theme != result.value:
+            self.previous_theme = self.current_theme
+        self.current_theme = result.value
+        self.sync_theme()
+
+    def rollback_theme(self):
+        if self.previous_theme is not None:
+            self.select_theme(self.previous_theme)
 
     def save_png(self):
         name, _ = QFileDialog.getSaveFileName(self, "モック画面を保存", "mock-screen.png", "PNG (*.png)")
         if name:
-            try:
-                Path(name).write_bytes(self.device.screenshot())
-            except OSError:
-                self.note("PNG の保存に失敗")
-            else:
-                self.note("PNG を保存")
+            self.submit(Read(ReadKind.SCREEN, Path(name)), lambda _: self.note("PNG を保存"))
+
+    def save_evidence(self):
+        path = REPOSITORY / "local" / "device-data" / f"studio-{uuid4().hex}"
+        self.submit(Read(ReadKind.EVIDENCE, path), lambda _: self.note(f"証跡を保存 {path.name}"))
+
+    def live_frame(self):
+        self.submit(Read(ReadKind.SCREEN), self.silent_frame)
+
+    def silent_frame(self, _result):
+        pass
 
     def start_series(self):
-        self.frames.clear()
-        self.series.setEnabled(False)
-        self.timer.start()
-        self.capture_frame()
+        self.submit(CaptureSeries(), self.series_finished)
 
-    def capture_frame(self):
-        self.frames.append(self.device.screenshot())
+    def series_finished(self, result):
+        self.frames = result.value
         self.result.setText(f"連続取得 {len(self.frames)}/5 枚（メモリ）")
-        if len(self.frames) == 5:
-            self.timer.stop()
-            self.series.setEnabled(True)
-            self.note("連続取得完了")
 
     def set_reference(self):
-        self.reference = self.device.screenshot()
+        self.reference = self.frame
         self.result.setText("比較元を設定しました。")
 
     def compare(self):
-        if self.reference is None:
+        if self.reference is None or self.frame is None:
             self.result.setText("先に比較元を設定してください。")
             return
-        with Image.open(BytesIO(self.reference)) as reference, Image.open(BytesIO(self.device.screenshot())) as current:
+        with Image.open(BytesIO(self.reference)) as reference, Image.open(BytesIO(self.frame)) as current:
             diff = ImageChops.difference(reference, current)
             pixels = diff.get_flattened_data() if hasattr(diff, "get_flattened_data") else diff.getdata()
             changed = sum(pixel != (0, 0, 0) for pixel in pixels)
@@ -234,55 +361,66 @@ class StudioWindow(QWidget):
         self.result.setText(f"差分 {changed:,} / 307,200 px ｜ (0, 100) の RGB {rgb}")
 
     def save_state(self):
-        self.backup = self.device.snapshot()
-        self.restore_button.setEnabled(True)
-        self.note("モック状態をメモリに保存")
+        self.submit(Backup(), self.backup_finished)
+
+    def backup_finished(self, result):
+        self.backup = result.value
 
     def restore(self):
-        if self.manual(lambda: self.device.restore(self.backup)):
-            self.sync_theme()
-            self.note("モック状態を復元")
+        if self.frame is not None:
+            self.submit(Recovery(RecoveryKind.RESTORE, screen_sha256=digest(self.frame)), self.theme_applied)
 
     def scenario(self):
-        original = self.device.snapshot()
-        before = self.device.screenshot()
-        expected = MockDevice()
-        expected.restore(original)
-        expected.tap("down")
-        after = expected.screenshot()
+        self.submit(Scenario(), lambda _: self.note("シナリオ成功"))
 
-        def require_screen(png):
-            if self.device.screenshot() != png or self.device.screenshot() != png:
-                raise ValueError("シナリオの画面が一致しません")
+    def stop(self):
+        self.timer.stop()
+        self.live.setChecked(False)
+        self.service.execute(Stop())
+        self.note("操作停止を要求しました")
+        self.update_controls()
 
-        def step(action, source, destination):
-            self.operations.automatic(action, recognise_source=lambda: require_screen(source),
-                                      verify_destination=lambda: require_screen(destination))
+    def resume(self):
+        result = self.service.execute(Stop(resume=True))
+        self.safety = result.safety
+        self.note("停止要求を解除しました")
+        self.update_controls()
 
-        try:
-            step(lambda: self.device.tap("down"), before, after)
-            step(lambda: self.device.restore(original), after, before)
-        except (OSError, RuntimeError, ValueError):
-            self.note("シナリオ失敗")
-        else:
-            self.note("シナリオ成功")
-        self.show_frame()
+    def closeEvent(self, event):
+        self.closing = True
+        if self.pending is not None:
+            self.stop()
+            event.ignore()
+            return
+        self.timer.stop()
+        self.worker.shutdown(wait=False, cancel_futures=True)
+        super().closeEvent(event)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preview", type=Path, help="モック GUI の画面を PNG に保存")
+    parser.add_argument("--mode", choices=("mock", "device"), default="mock")
     args = parser.parse_args()
     app = QApplication(sys.argv[:1])
-    window = StudioWindow(MockDevice())
+    if args.preview and args.mode != "mock":
+        parser.error("プレビューはモックモードのみ利用できます")
+    window = StudioWindow(MockDevice() if args.mode == "mock" else None)
     window.resize(1120, 780)
     window.show()
     window.windowHandle().screenChanged.connect(lambda _screen: window.fit_to_work_area())
     if args.preview:
-        app.processEvents()
-        window.show_frame()
-        if not window.grab().save(str(args.preview), "PNG"):
-            raise SystemExit("プレビューを保存できません")
+        def save_preview():
+            if window.pending is None:
+                timer.stop()
+                ok = window.frame is not None and window.grab().save(str(args.preview), "PNG")
+                window.close()
+                app.exit(0 if ok else 1)
+
+        timer = QTimer(interval=25)
+        timer.timeout.connect(save_preview)
+        timer.start()
+        sys.exit(app.exec())
     else:
         sys.exit(app.exec())
 
