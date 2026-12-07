@@ -30,7 +30,8 @@ SETTINGS = {
     "colour-sunrise-time": "/opt/muos/config/settings/colour/sunrise_time",
     "colour-sunset-time": "/opt/muos/config/settings/colour/sunset_time",
 }
-KEYS = ("up", "down", "left", "right", "a", "b", "x", "y", "menu")
+KEYS = ("up", "down", "left", "right", "a", "b", "x", "y", "menu",
+        "select", "start", "l1", "l2", "r1", "r2")
 MARK = "__DEVICE_STUDIO_OK__"
 
 

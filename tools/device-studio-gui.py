@@ -47,18 +47,21 @@ class StudioWindow(QWidget):
         self.timer.timeout.connect(self.live_frame)
         self.setWindowTitle("muOS Device Studio")
         self.setStyleSheet("""
-            QWidget { background: #111b26; color: #e8f0f8; font-size: 14px; }
-            QGroupBox { border: 1px solid #354759; border-radius: 5px;
+            QWidget { background: #18181B; color: #FAFAFA; font-size: 14px; }
+            QGroupBox { border: 1px solid #3F3F46; border-radius: 6px;
                         margin-top: 9px; padding: 10px 8px 7px; }
             QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; }
-            QPushButton { background: #223449; border: 1px solid #40556a;
-                          border-radius: 4px; padding: 6px 8px; }
-            QPushButton:hover, QTabBar::tab:selected { background: #2c5060; }
-            QPushButton:checked { background: #215a65; }
-            QPushButton:disabled { color: #778796; }
-            QPlainTextEdit, QTabWidget::pane { background: #0e1721; border: 1px solid #354759; }
-            QTabBar::tab { background: #223449; padding: 7px 14px; }
-            QLabel#screen { background: #090f16; color: #9aaebf; }
+            QGroupBox#gamepad { background: #27272A; border-radius: 14px; }
+            QGroupBox#gamepad QWidget { background: transparent; }
+            QPushButton, QGroupBox#gamepad QPushButton { background: #3F3F46; border: 1px solid #52525B;
+                          border-radius: 5px; padding: 6px 8px; }
+            QGroupBox#gamepad QPushButton { border-radius: 11px; padding: 3px; }
+            QPushButton:hover, QGroupBox#gamepad QPushButton:hover { border-color: #EEEEEE; }
+            QPushButton:checked, QTabBar::tab:selected { color: #18181B; background: #EEEEEE; }
+            QPushButton:disabled, QGroupBox#gamepad QPushButton:disabled { color: #A1A1AA; }
+            QPlainTextEdit, QTabWidget::pane { background: #27272A; border: 1px solid #3F3F46; }
+            QTabBar::tab { background: #3F3F46; padding: 7px 14px; }
+            QLabel#screen { background: #18181B; color: #FAFAFA; }
         """)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 10, 12, 8)
@@ -108,41 +111,44 @@ class StudioWindow(QWidget):
         left.addWidget(self.result)
 
         self.tabs = QTabWidget()
-        self.tabs.setMinimumWidth(358)
         columns.addWidget(self.tabs, 3)
         control_tab = QWidget()
         right = QVBoxLayout(control_tab)
         right.setContentsMargins(8, 8, 8, 8)
         self.tabs.addTab(control_tab, "操作")
-        controls, control_layout = self.group("仮想コントローラー")
+        controls, control_layout = self.group("コントローラー")
+        controls.setObjectName("gamepad")
         right.addWidget(controls)
         grid = QGridLayout()
+        grid.setSpacing(5)
+        grid.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         control_layout.addLayout(grid)
         bindings = (
-            ("up", "↑", "Up", 0, 1), ("down", "↓", "Down", 2, 1),
-            ("left", "←", "Left", 1, 0), ("right", "→", "Right", 1, 2),
-            ("a", "A", "Z", 1, 7), ("b", "B", "X", 2, 6),
-            ("x", "X", "A", 0, 6), ("y", "Y", "S", 1, 5),
-            ("menu", "MENU", "Escape", 3, 3),
+            ("l2", "L2", "F2", 0, 0), ("l1", "L1", "F1", 0, 1),
+            ("r1", "R1", "F3", 0, 5), ("r2", "R2", "F4", 0, 6),
+            ("up", "↑", "Up", 1, 1), ("down", "↓", "Down", 3, 1),
+            ("left", "←", "Left", 2, 0), ("right", "→", "Right", 2, 2),
+            ("menu", "MENU", "Escape", 2, 3),
+            ("x", "X", "A", 1, 5), ("y", "Y", "S", 2, 4),
+            ("a", "A", "Z", 2, 6), ("b", "B", "X", 3, 5),
+            ("select", "SELECT", "F5", 4, 2), ("start", "START", "F6", 4, 4),
         )
-        for key, label, binding, y, x in bindings:
+        for key, label, binding, row, column in bindings:
             send = lambda key=key: self.tap(key)
             button = self.button(label, lambda _checked=False, send=send: send())
             button.setObjectName(f"controller_{key}")
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            if key == "menu":
-                grid.addWidget(button, y, x, 1, 2)
-            else:
-                button.setFixedSize(40, 36)
-                grid.addWidget(button, y, x)
+            button.setFixedSize(54, 35)
+            grid.addWidget(button, row, column)
             self.mutation_widgets.append(button)
             shortcut = QShortcut(QKeySequence(binding), self)
             shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
             shortcut.setAutoRepeat(False)
             shortcut.activated.connect(send)
-        grid.setColumnMinimumWidth(3, 26)
-        grid.setColumnStretch(4, 1)
-        control_layout.addWidget(QLabel("方向キー / Z・X・A・S / Esc"))
+        controls.setMinimumWidth(7 * 54 + 6 * grid.spacing() + 20)
+        self.tabs.setMinimumWidth(controls.minimumWidth() + 20)
+        controls_hint = QLabel("方向キー・Z/X/A/S・Esc ｜ L1/L2/R1/R2: F1–F4 ｜ SELECT/START: F5/F6", wordWrap=True)
+        right.addWidget(controls_hint)
         row = QHBoxLayout()
         self.combination = QCheckBox("長押し・同時押し")
         self.combination.toggled.connect(lambda _: self.clear_keys())
@@ -154,9 +160,9 @@ class StudioWindow(QWidget):
         for widget in (self.combination, self.hold, self.send_keys):
             row.addWidget(widget)
             self.mutation_widgets.append(widget)
-        control_layout.addLayout(row)
+        right.addLayout(row)
         self.key_selection = QLabel("選択キーなし")
-        control_layout.addWidget(self.key_selection)
+        right.addWidget(self.key_selection)
 
         picker, picker_layout = self.group("RGB取得結果")
         self.rgb_result = QLabel("RGB取得を選び、画面をクリックしてください。", wordWrap=True)
@@ -284,7 +290,7 @@ class StudioWindow(QWidget):
 
     def update_controls(self):
         stopped = self.service.cancelled.is_set()
-        idle = self.pending is None and not self.closing
+        idle = (self.pending is None or self.callback == self.silent_frame) and not self.closing
         connected = self.service.connected
         writable = idle and connected and not stopped and self.safety == "ready"
         for widget in self.mutation_widgets:
@@ -350,7 +356,8 @@ class StudioWindow(QWidget):
             return False
         self.callback = callback
         self.pending = self.worker.submit(self.service.execute, request)
-        self.update_controls()
+        if callback != self.silent_frame:
+            self.update_controls()
         self.poller.start()
         return True
 
@@ -358,6 +365,9 @@ class StudioWindow(QWidget):
         if self.pending is None or not self.pending.done():
             return
         future, callback = self.pending, self.callback
+        background = callback == self.silent_frame
+        had_frame = self.frame is not None
+        previous_safety = self.safety
         self.pending = self.callback = None
         self.connecting = False
         self.poller.stop()
@@ -371,7 +381,7 @@ class StudioWindow(QWidget):
             self.safety = result.safety
             if result.evidence_code == "evidence_write_failed":
                 self.note(f"証跡の保存に失敗 [{result.run_id[:8]}]")
-            if result.frame is not None:
+            if result.frame is not None and result.frame != self.frame:
                 self.frame = result.frame
                 self.show_frame()
             if not result.ok:
@@ -387,6 +397,8 @@ class StudioWindow(QWidget):
                 if callback != self.silent_frame:
                     self.note(f"{result.operation} 完了 [{result.code}] {result.run_id[:8]}"
                               f" ｜ 確認 {result.confirmed_steps} 件 ｜ {result.elapsed_ms} ms")
+                if background and had_frame and self.safety == previous_safety and not self.closing:
+                    return
         self.update_controls()
         if self.closing:
             self.close()
@@ -506,6 +518,7 @@ def main():
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--serial", help="操作対象のADBシリアル")
     parser.add_argument("--operate", action="store_true", help="指定端末へのキー入力を許可")
+    parser.add_argument("--operate-usb", action="store_true", help="一意に確認したUSB端末へのキー入力を許可")
     args = parser.parse_args()
     if args.operate and (args.mode != "device" or not args.serial):
         parser.error("--operate には --mode device と --serial が必要です")
@@ -516,7 +529,10 @@ def main():
         window = StudioWindow(MockDevice())
     else:
         def create_device(cancelled):
-            return Studio(args.adb, args.serial, allow_keys=args.operate, cancelled=cancelled)
+            serial = args.serial
+            if args.operate_usb and serial is None:
+                serial = Studio(args.adb, cancelled=cancelled).serial
+            return Studio(args.adb, serial, allow_keys=args.operate or args.operate_usb, cancelled=cancelled)
         window = StudioWindow(None, device_factory=create_device)
     window.resize(1120, 700)
     window.show()

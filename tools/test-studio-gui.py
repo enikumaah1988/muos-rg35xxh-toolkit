@@ -106,6 +106,8 @@ class GuiTest(unittest.TestCase):
             ("left", Qt.Key.Key_Left), ("right", Qt.Key.Key_Right),
             ("a", Qt.Key.Key_Z), ("b", Qt.Key.Key_X),
             ("x", Qt.Key.Key_A), ("y", Qt.Key.Key_S), ("menu", Qt.Key.Key_Escape),
+            ("l1", Qt.Key.Key_F1), ("l2", Qt.Key.Key_F2), ("r1", Qt.Key.Key_F3),
+            ("r2", Qt.Key.Key_F4), ("select", Qt.Key.Key_F5), ("start", Qt.Key.Key_F6),
         )
         with patch.object(win.device, "tap", wraps=win.device.tap) as tap:
             for key, shortcut in bindings:
@@ -151,13 +153,23 @@ class GuiTest(unittest.TestCase):
         self.assertTrue(available.contains(win.frameGeometry()), win.frameGeometry())
         buttons = win.scroll.widget().findChildren(QPushButton)
         buttons = [button for button in buttons if button.isVisible()]
-        self.assertEqual(len(buttons), 10)
+        self.assertEqual(len(buttons), 16)
         for button in buttons:
             win.scroll.ensureWidgetVisible(button, 0, 0)
             viewport = win.scroll.viewport()
             self.assertTrue(viewport.rect().contains(button.mapTo(viewport, button.rect().center())),
                             button.text())
 
+
+    def test_live_frames_do_not_toggle_controls(self):
+        win = self.window
+        button = win.findChild(QPushButton, "controller_down")
+        with patch.object(win, "update_controls", wraps=win.update_controls) as update:
+            win.live_frame()
+            self.assertTrue(button.isEnabled())
+            self.wait_idle()
+            self.assertTrue(button.isEnabled())
+            update.assert_not_called()
 
     def test_busy_live_read_drops_input_and_keeps_qt_responsive(self):
         win = self.window

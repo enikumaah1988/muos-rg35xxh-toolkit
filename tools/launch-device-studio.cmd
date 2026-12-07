@@ -6,4 +6,4 @@ if not exist "%python%" (
     pause
     exit /b 1
 )
-start "" "%python%" -X utf8 "%~dp0device-studio-gui.py" --mode device %*
+start "" "%python%" -X utf8 "%~dp0device-studio-gui.py" --mode device --operate-usb %*
