@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 from typing import NotRequired, Protocol, TypedDict
 
-from studio_io import decode_screen
+from studio_io import NO_CONSOLE, decode_screen
 from studio_environment import BOOT_SOURCE, read_environment
 from studio_safety import StudioError, digest
 
@@ -126,7 +126,7 @@ def run_cancellable(argv, timeout, cancelled):
         raise StudioError("cancelled", "操作がキャンセルされました")
     # 子プロセスの終了後もパイプを保持する別プロセスの影響を受けない。
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        process = subprocess.Popen(argv, stdout=stdout, stderr=stderr)
+        process = subprocess.Popen(argv, stdout=stdout, stderr=stderr, creationflags=NO_CONSOLE)
         try:
             while True:
                 if cancelled():
@@ -243,7 +243,8 @@ class Studio:
         if self.cancelled and self.runner is subprocess.run:
             output = run_cancellable(argv, timeout, self.cancelled)
         else:
-            output = self.runner(argv, capture_output=True, check=True, timeout=timeout).stdout
+            output = self.runner(argv, capture_output=True, check=True, timeout=timeout,
+                                 creationflags=NO_CONSOLE).stdout
         if self.cancelled and self.cancelled():
             raise StudioError("cancelled", "操作がキャンセルされました")
         if deadline is not None:
