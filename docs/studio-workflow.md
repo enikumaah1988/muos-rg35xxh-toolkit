@@ -6,7 +6,7 @@
 
 ## プロファイルと操作
 
-- 実機再接続後、最初に読み取り専用の `device-studio.py identify`、`themes`、`settings`、`backup` を実行する。現在のMONOを復元基準として記録する。
+- 実機再接続後、最初に読み取り専用の `device-studio.py identify`、`themes`、`settings`、`backup` を実行する。ユーザーが正常動作を確認した現行環境を復元基準として記録する。
 - `studio-workflow.py signature <PNG> 0 44 640 436` のように、時計・電池・アニメーションといった変動部分を外した領域のRGBハッシュを作る。正しい選択枠と画面の内容が識別領域に入るようにする。実機画像と端末固有のプロファイルはローカルに保管する。
 - JSONの `region` は左上・右下の4座標。 `states` は画面名をキーに `{"hashes": ["<画面のSHA-256>"]}` を定義する。 `themes` はテーマ名を、 `scenarios` はシナリオ名をキーに、各 `{"start": "<開始画面>", "steps": [...]}` を定義する。キー操作の各ステップは `{"from":"<画面>", "to":"<次画面>", "keys":["down"]}`。標準テーマ一覧を開く最初のステップは `keys` の代わりに `"action":"open-picker"` を指定できる。選択済み項目と標準の決定キーを含め、初回にプロファイルを目視で校正する。
 - `studio-workflow.py --serial <ADB-ID> --operate select-theme RETRO --profile local/device-data/profile.json --out local/device-data/result-retro`。名前で校正済みのルートを選び、標準UIで切替後に選択値を照合する。MONOも同様に別ルートを定義する。任意の未登録テーマ、別言語、異なる表示設定への汎用文字認識は実装外。

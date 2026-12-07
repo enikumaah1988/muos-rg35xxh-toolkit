@@ -21,7 +21,7 @@ python tools/device-studio.py theme-verify <選択したテーマ名>
 python tools/device-studio.py --serial <ADB-ID> --operate restore-boot local/device-data/mono --expect <起動BMPの現行SHA> <充電BMPの現行SHA>
 ```
 
-実機操作は [操作許可と中断からの復旧](studio-safety.md) に記載した MONO の保全・独立復元確認と操作許可を前提とします。
+実機操作は [操作許可と中断からの復旧](studio-safety.md) に記載した ユーザーが正常動作を確認した現行環境の保全・独立復元確認と操作許可を前提とします。
 
 - 物理ADB端末を一意に選択し、端末上のボード名を確認します。認証情報や任意の設定ファイルを収集しません。読み取り設定はハードコードした許可リストに限ります。
 - PNGは標準 `fbgrab` から標準出力へ直接取得し、PC側で Pillow により PNG の完全性と640×480を確認します。証跡にはシリアルを含めません。PNGはローカル保管です。
