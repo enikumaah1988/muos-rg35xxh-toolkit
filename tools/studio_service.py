@@ -39,6 +39,7 @@ class Input:
     keys: tuple[str, ...]
     screen_sha256: str
     hold_ms: int = 120
+    use_displayed_frame: bool = False
 
 
 @dataclass(frozen=True)
@@ -148,6 +149,7 @@ class StudioService:
         self.busy = Lock()
         self.cancelled = Event()
         self.backup = None
+        self.displayed_frame = None
         if self.operations is not None:
             self.validate_binding()
 
@@ -172,6 +174,7 @@ class StudioService:
             return result
         self.phase = "connecting" if connect else None
         self.connected = False
+        self.displayed_frame = None
         try:
             if connect:
                 self.check_cancelled()
@@ -256,6 +259,7 @@ class StudioService:
             result.code = "stop_requested"
         elif self.busy.acquire(blocking=False):
             try:
+                self.displayed_frame = None
                 self.cancelled.clear()
                 result.code = "stop_reset"
             finally:
@@ -284,7 +288,10 @@ class StudioService:
         if self.flow is not None:
             result.confirmed_steps = self.flow.confirmed_steps
         if result.frame is not None:
-            result.image_sha256.append(digest(result.frame))
+            image_hash = digest(result.frame)
+            result.image_sha256.append(image_hash)
+            if result.ok and self.connected and self.limited_keys_allowed() and not self.cancelled.is_set():
+                self.displayed_frame = (image_hash, time.monotonic())
         if self.operations is not None:
             try:
                 data = self.operations.state.read()
@@ -332,8 +339,12 @@ class StudioService:
             self.read_request(request, result)
         elif isinstance(request, Input):
             self.validate_input(request)
+            limited_keys = self.limited_keys_allowed()
+            check_frame = None
+            if limited_keys and request.use_displayed_frame:
+                check_frame = lambda: self.require_displayed_frame(request.screen_sha256)
             self.manual(lambda: self.press(request.keys, request.hold_ms), request.screen_sha256, result,
-                        limited_keys=self.limited_keys_allowed())
+                        limited_keys=limited_keys, check_frame=check_frame)
         elif isinstance(request, (Theme, Scenario)):
             self.run_workflow(request, result)
         elif isinstance(request, Backup):
@@ -405,8 +416,16 @@ class StudioService:
     def press(self, keys, hold_ms):
         self.device.press(keys, hold_ms)
 
-    def manual(self, action, screen, result, *, limited_keys=False):
-        frame = self.operations.manual(action, screen, check=self.check_cancelled, limited_keys=limited_keys)
+    def require_displayed_frame(self, expected):
+        if self.displayed_frame is not None:
+            image_hash, captured_at = self.displayed_frame
+            if expected == image_hash and time.monotonic() - captured_at <= 5:
+                return
+        raise StudioError("stale_screen", "表示画面が古くなりました。画面を取得し直してください")
+
+    def manual(self, action, screen, result, *, limited_keys=False, check_frame=None):
+        frame = self.operations.manual(action, screen, check=self.check_cancelled,
+                                       limited_keys=limited_keys, check_frame=check_frame)
         if limited_keys:
             result.frame = frame
         result.confirmed_steps = 1

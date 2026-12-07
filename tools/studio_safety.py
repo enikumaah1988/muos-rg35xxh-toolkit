@@ -223,9 +223,11 @@ class Operations:
         data["pending"] = None
         self.state.write(data)
 
-    def manual(self, action, screen, *, check=None, limited_keys=False):
+    def manual(self, action, screen, *, check=None, limited_keys=False, check_frame=None):
         data = self.ready(limited_keys=limited_keys)
-        if (digest(self.backend.screenshot()) != screen
+        if check_frame is not None:
+            check_frame()
+        elif (digest(self.backend.screenshot()) != screen
                 or (not limited_keys and digest(self.backend.screenshot()) != screen)):
             raise StudioError("stale_screen", "確認した画面と現在画面が一致しません")
         if check is not None:

@@ -344,6 +344,8 @@ class StudioWindow(QWidget):
                 self.note(f"操作に失敗しました [{result.code}] {result.run_id[:8]}")
                 if self.service.connected:
                     self.sync_theme()
+                    if result.code == "stale_screen" and not self.service.simulated:
+                        self.submit(Read(ReadKind.SCREEN))
                 else:
                     self.clear_view()
             else:
@@ -392,11 +394,13 @@ class StudioWindow(QWidget):
             self.key_selection.setText(" + ".join(self.selected_keys) or "選択キーなし")
             self.update_controls()
         else:
-            self.submit(Input((key,), digest(self.frame)), lambda _: self.note(f"入力: {key}"))
+            request = Input((key,), digest(self.frame), use_displayed_frame=not self.service.simulated)
+            self.submit(request, lambda _: self.note(f"入力: {key}"))
 
     def send_combination(self):
         if self.frame is not None and self.safety == "ready" and self.selected_keys:
-            request = Input(tuple(self.selected_keys), digest(self.frame), self.hold.value())
+            request = Input(tuple(self.selected_keys), digest(self.frame), self.hold.value(),
+                            use_displayed_frame=not self.service.simulated)
             if self.submit(request):
                 self.clear_keys()
 

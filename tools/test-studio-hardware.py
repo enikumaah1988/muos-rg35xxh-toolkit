@@ -13,7 +13,7 @@ from studio_device import MARK, Studio, device_session
 from studio_environment import DISPLAY, LANGUAGE, read_environment
 from studio_io import Deadline
 from studio_safety import Operations, SafetyState, StudioError, digest, drawing_conditions, restoration_identity
-from studio_service import Input, Recovery, RecoveryKind, Scenario, Stop, StudioService, Theme
+from studio_service import Input, Read, ReadKind, Recovery, RecoveryKind, Scenario, Stop, StudioService, Theme
 
 
 class Adb:
@@ -197,7 +197,12 @@ class HardwareTest(unittest.TestCase):
                 self.assertEqual(service.execute(request).code, "cancelled")
                 service.execute(Stop(resume=True))
                 self.assertEqual(sent, [])
-                self.assertTrue(service.execute(request).ok)
+                gui_request = Input(("down",), digest(frame), use_displayed_frame=True)
+                self.assertEqual(service.execute(gui_request).code, "stale_screen")
+                self.assertTrue(service.execute(Read(ReadKind.SCREEN)).ok)
+                capture_count = sum("fbgrab" in call[-1] for call in adb.calls)
+                self.assertTrue(service.execute(gui_request).ok)
+                self.assertEqual(sum("fbgrab" in call[-1] for call in adb.calls) - capture_count, 1)
                 self.assertEqual(len(sent), 1)
                 self.assertIn(boot_id.decode(), sent[0])
                 self.assertIn("down 0", sent[0])
