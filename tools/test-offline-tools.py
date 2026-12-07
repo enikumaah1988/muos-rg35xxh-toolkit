@@ -4,7 +4,6 @@ import json
 from io import BytesIO
 from pathlib import Path
 from subprocess import CompletedProcess
-import struct
 import tempfile
 import unittest
 
@@ -100,7 +99,9 @@ class StudioTest(unittest.TestCase):
         mock = MockAdb()
         device = studio.Studio(runner=mock)
         for width in (640, 320):
-            png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack("!II", width, 480)
+            frame = BytesIO()
+            Image.new("RGB", (width, 480)).save(frame, format="PNG")
+            png = frame.getvalue()
             mock.payload = base64.b64encode(png)
             if width == 640:
                 self.assertEqual(device.screenshot(), png)

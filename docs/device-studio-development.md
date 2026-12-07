@@ -26,10 +26,10 @@
 ```
 
 ```powershell
-py tools/studio-workflow.py calibrate local/calibration/captures.json > local/calibration/states.json
+py tools/studio-workflow.py calibrate local/device-data/captures.json --out local/device-data/states.json
 ```
 
-出力の `region` と `states` を端末・OS・テーマ条件に対応するプロファイルへ取り込み、既存の `themes` と `scenarios` を追加する。時計などの変動部を除外し、選択行、確認ダイアログ、エラー表示が識別できる範囲を残す。状態ごとに画面を採取し、似た画面同士で衝突がないことを確認する。
+出力をプロファイルの土台にして `themes` と `scenarios` を追加する。現在の適用条件と期限は [画面照合と自動遷移](studio-workflow.md) を参照。時計などの変動部を除外し、選択行、確認ダイアログ、エラー表示が識別できる範囲を残す。状態ごとに画面を採取し、似た画面同士で衝突がないことを確認する。
 
 現行 CLI が利用する active テーマ設定は適用結果の照合に、`pidof muxlaunch` は選択画面を起動できる条件の補助に使える。どちらも表示中のダイアログや選択行は識別できない。安定した読み取り用の標準状態 API の有無は当該ビルドで調べる。複数 ROI やテンプレート照合はオフラインで誤一致率を測り、当面は校正候補の提示に使う。入力の許可条件は完全一致を維持する。
 

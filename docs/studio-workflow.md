@@ -9,9 +9,13 @@
 - 実機再接続後、最初に読み取り専用の `device-studio.py identify`、`themes`、`settings`、`backup` を実行する。現在のMONOを復元基準として記録する。
 - `studio-workflow.py signature <PNG> 0 44 640 436` のように、時計・電池・アニメーションといった変動部分を外した領域のRGBハッシュを作る。正しい選択枠と画面の内容が識別領域に入るようにする。実機画像と端末固有のプロファイルはローカルに保管する。
 - JSONの `region` は左上・右下の4座標。 `states` は画面名をキーに `{"hashes": ["<画面のSHA-256>"]}` を定義する。 `themes` はテーマ名を、 `scenarios` はシナリオ名をキーに、各 `{"start": "<開始画面>", "steps": [...]}` を定義する。キー操作の各ステップは `{"from":"<画面>", "to":"<次画面>", "keys":["down"]}`。標準テーマ一覧を開く最初のステップは `keys` の代わりに `"action":"open-picker"` を指定できる。選択済み項目と標準の決定キーを含め、初回にプロファイルを目視で校正する。
-- `studio-workflow.py --serial <ADB-ID> --operate select-theme RETRO --profile local-profile.json --out result-retro`。名前で校正済みのルートを選び、標準UIで切替後に選択値を照合する。MONOも同様に別ルートを定義する。任意の未登録テーマ、別言語、異なる表示設定への汎用文字認識は実装外。
-- `scenario R06` は同じ実行方式で画面を自動遷移する。 `press a x --hold-ms 600 --from-state <画面> --to-state <画面> --profile <JSON> --out <未作成のローカル先>` は同時押し・長押しを行う。保持時間は30〜1000ms、同時は3キーまで。押下を1データグラムにまとめ、終了時に解放する。ADBが応答しないときに追加入力や再送をしない。露出・液晶観測や実機の解放挙動は別途検証する。
-- `capture-series <新規ローカル先> --count 10 --interval 0.5` は画像・UTC時刻・SHA-256を逐次保存する。 `metrics <PNG> <4座標> --rgb 232 232 232` は支配色と一致画素の右端xを表示する。欠け判定は背景と前後画像も含めて確認し、一致画素だけで合否を決めない。
+- `studio-workflow.py --serial <ADB-ID> --operate select-theme RETRO --profile local/device-data/profile.json --out local/device-data/result-retro`。名前で校正済みのルートを選び、標準UIで切替後に選択値を照合する。MONOも同様に別ルートを定義する。任意の未登録テーマ、別言語、異なる表示設定への汎用文字認識は実装外。
+- `scenario R06` は同じ実行方式で画面を自動遷移する。 `press a x --hold-ms 600 --from-state <画面> --to-state <画面> --profile <JSON> --out local/device-data/press-result` は同時押し・長押しを行う。保持時間は30〜1000ms、同時は3キーまで。押下を1データグラムにまとめ、終了時に解放する。ADBが応答しないときに追加入力や再送をしない。露出・液晶観測や実機の解放挙動は別途検証する。
+- `capture-series local/device-data/series --count 10 --interval 0.5` は画像・UTC時刻・SHA-256を逐次保存する。 `metrics <PNG> <4座標> --rgb 232 232 232` は支配色と一致画素の右端xを表示する。欠け判定は背景と前後画像も含めて確認し、一致画素だけで合否を決めない。
+
+実機自動操作に使えるのは `profile_version: 1` のプロファイル。 `applicability.environment` は承認・実測と同じ機種、OS、ビルド、SD 識別情報、言語、表示条件を指定する。 `baseline_theme_id` は承認の基準テーマ識別子、`start_active_sha256` はシナリオ開始時の active の生バイト列の SHA-256、`resolution` は `[640, 480]` を指定する。校正コマンドはマニフェストの `applicability` をコピーし、RGB 完全一致方式と ROI・署名一覧のハッシュを `calibration` に記録する。条件が不明・不一致の場合は自動操作を拒否する。
+
+`--timeout` は1遷移の全体予算で、既定は3秒。毎回の ADB 呼び出しには残り時間と45秒の短い方を渡し、期限後の応答は破棄する。入力開始後の期限切れや Ctrl+C は状態不明として保持する。画面取得だけが残り時間内に再試行され、入力の再送は行わない。シナリオ前後の証跡取得は操作ごとの ADB 上限を使う。
 
 各入力の直前に2フレームの照合を行い、到達画面を検証する。未知・重複・時間切れ・通信例外では停止し、同じ入力は再送しない。切替の前後に設定値、色温度ノードの読値（取得できない場合はnull）、起動・充電BMPのSHA-256、原寸画像を記録する。入力が届いた直後の通信断では端末状態が変わっている可能性があるため、再接続後は読み取り確認から再開する。シリアルを証跡に出力しない。復元は既存の固定BMP復元手順を使用し、SDへの書込みや全機能を実機確認した扱いにはしない。
 

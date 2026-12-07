@@ -1,5 +1,6 @@
 """画面遷移の成功・異常停止を実機なしで検証する。"""
 import importlib.util
+from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
 import subprocess
@@ -30,6 +31,9 @@ class Device:
         self.disconnect = disconnect
         self.inputs = []
         self.path = "MONO"
+
+    def time_budget(self, _deadline):
+        return nullcontext()
 
     def identify(self):
         return "mock"
@@ -110,13 +114,13 @@ class WorkflowTest(unittest.TestCase):
                 workflow(device, profile(device)).select("RETRO", Path(d) / "result")
             self.assertEqual(device.inputs, [])
 
-    def test_absent_transition_times_out_without_retry(self):
+    def test_expired_transition_does_not_start_input(self):
         with tempfile.TemporaryDirectory() as d:
             device = Device("home")
             plan = profile(device)
             with self.assertRaises(RuntimeError):
                 workflow(device, plan).transition(plan["themes"]["RETRO"]["steps"][0], Path(d), 1, timeout=0)
-            self.assertEqual(len(device.inputs), 1)
+            self.assertEqual(device.inputs, [])
 
     def test_ambiguous_signature_and_invalid_hold(self):
         device = Device()

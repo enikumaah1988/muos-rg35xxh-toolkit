@@ -1,5 +1,7 @@
 # Device Studio Windows ローカル開発引き継ぎ
 
+この文書は移行時点の記録です。現行 CLI の仕様は [操作許可と中断からの復旧](studio-safety.md) と [画面照合と自動遷移](studio-workflow.md) を参照してください。
+
 ## 対象と移行時点
 
 Device Studio は Windows PC から USB ADB で RG35XX H を操作し、muOS の画面・テーマ・設定の検証を自動化するホスト側ツール。対象 OS は muOS Andromeda 2606.0。開発環境は Windows、PowerShell、Git、ローカル Codex、Python。実機検証段階では Android SDK Platform-Tools の ADB と Windows の USB ドライバーを使用する。

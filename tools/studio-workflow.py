@@ -3,13 +3,14 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
-from io import BytesIO
+import math
 import json
 from pathlib import Path
 import re
 import time
 
-from PIL import Image
+from studio_io import Deadline, decode_screen, private_output
+from studio_safety import environment_identity, fingerprint, sha256_value
 
 SPEC = importlib.util.spec_from_file_location("studio", Path(__file__).with_name("device-studio.py"))
 studio = importlib.util.module_from_spec(SPEC)
@@ -20,10 +21,7 @@ def image_hash(data, rect):
     x1, y1, x2, y2 = rect
     if not (0 <= x1 < x2 <= 640 and 0 <= y1 < y2 <= 480):
         raise ValueError("識別領域が範囲外です")
-    with Image.open(BytesIO(data)) as image:
-        if image.format != "PNG" or image.size != (640, 480):
-            raise ValueError("参照画面は640×480が必要です")
-        return hashlib.sha256(image.convert("RGB").crop(rect).tobytes()).hexdigest()
+    return hashlib.sha256(decode_screen(data).crop(rect).tobytes()).hexdigest()
 
 
 class Flow:
@@ -59,7 +57,32 @@ class Flow:
                 raise studio.StudioError("unexpected_screen", "画面が一致しません")
         return png
 
-    def transition(self, edge, evidence, i, timeout=3, target=None):
+    def check_profile(self, *, starting):
+        if self.operations.simulated:
+            return
+        approval = self.operations.state.read()["mono"]
+        applicability = self.spec.get("applicability")
+        if (type(self.spec.get("profile_version")) is not int or self.spec["profile_version"] != 1
+                or not isinstance(applicability, dict)
+                or applicability.get("resolution") != [640, 480]
+                or environment_identity(applicability.get("environment")) != approval["environment"]
+                or applicability.get("baseline_theme_id") != approval["theme_id"]
+                or not sha256_value(applicability.get("start_active_sha256"))
+                or self.spec.get("calibration") != {
+                    "method": "rgb-exact", "signatures_sha256": fingerprint([self.rect, self.states])
+                }):
+            raise studio.StudioError("profile_mismatch", "画面プロファイルの適用条件が一致しません")
+        if starting and studio.digest(self.device.read(studio.ACTIVE)) != applicability["start_active_sha256"]:
+            raise studio.StudioError("profile_mismatch", "画面プロファイルの開始テーマが一致しません")
+
+    def transition(self, edge, evidence, i, timeout=3, target=None, cancelled=None):
+        deadline = Deadline.start(timeout, cancelled)
+
+        def recognise():
+            deadline.remaining()
+            self.check_profile(starting=i == 1)
+            self.require(edge["from"])
+
         def send():
             if edge.get("action") == "open-picker":
                 self.device.picker()
@@ -67,31 +90,31 @@ class Flow:
                 self.device.press(edge["keys"], edge.get("hold_ms", 120))
 
         def verify():
-            png = self.wait_for_destination(edge, timeout)
+            png = self.wait_for_destination(edge, deadline)
             if target is not None and self.device.read(studio.ACTIVE).decode().strip() != target:
                 raise studio.StudioError("theme_mismatch", "選択されたテーマ名が一致しません")
             (evidence / f"step-{i:02}.png").write_bytes(png)
 
-        self.operations.automatic(send, recognise_source=lambda: self.require(edge["from"]),
-                                  verify_destination=verify)
+        with self.device.time_budget(deadline):
+            deadline.remaining()
+            self.operations.automatic(send, recognise_source=recognise, verify_destination=verify,
+                                      check=deadline.remaining)
 
-    def wait_for_destination(self, edge, timeout):
-        deadline = time.monotonic() + timeout
+    def wait_for_destination(self, edge, deadline):
         while True:
+            deadline.remaining()
             try:
                 actual, _ = self.capture()
             except (studio.subprocess.TimeoutExpired, studio.subprocess.CalledProcessError):
                 # 再試行は画面取得だけに限定する。
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.1)
+                time.sleep(min(0.1, deadline.remaining()))
                 continue
+            deadline.remaining()
             if actual == edge["to"]:
                 return self.require(actual)
-            # 次画面の描画待ち中だけ既知の遷移元を許す。未知画面では操作を再送しない。
-            if actual != edge["from"] or time.monotonic() >= deadline:
+            if actual != edge["from"]:
                 raise studio.StudioError("transition_unconfirmed", "画面遷移を確認できません")
-            time.sleep(0.1)
+            time.sleep(min(0.1, deadline.remaining()))
 
     def record(self, out, name):
         png = self.device.screenshot()
@@ -111,7 +134,7 @@ class Flow:
             "settings": settings, "screen_colour_temperature": colour, "boot_sha256": boot, "png_sha256": studio.digest(png),
         }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    def sequence(self, start, edges, evidence, target=None):
+    def sequence(self, start, edges, evidence, target=None, *, timeout=3, cancelled=None):
         if start not in self.states or not edges or len(edges) > 30:
             raise ValueError("不正な遷移数です")
         current = start
@@ -132,7 +155,8 @@ class Flow:
             self.require(start)
             self.record(evidence, "before")
             for i, edge in enumerate(edges, 1):
-                self.transition(edge, evidence, i, target=target if i == len(edges) else None)
+                self.transition(edge, evidence, i, timeout=timeout,
+                                target=target if i == len(edges) else None, cancelled=cancelled)
                 completed = i
             self.require(current)
             self.record(evidence, "after")
@@ -144,11 +168,11 @@ class Flow:
             )
             raise
 
-    def select(self, name, evidence):
+    def select(self, name, evidence, **options):
         plan = self.spec["themes"].get(name)
         if not plan or name not in self.device.themes():
             raise ValueError("テーマの認識プロファイルまたは独立ディレクトリがありません")
-        self.sequence(plan["start"], plan["steps"], evidence, target=name)
+        self.sequence(plan["start"], plan["steps"], evidence, target=name, **options)
 
 
 def burst(device, out, count, interval):
@@ -172,11 +196,8 @@ def metrics(png, region, colour=None):
     x1, y1, x2, y2 = region
     if not (0 <= x1 < x2 <= 640 and 0 <= y1 < y2 <= 480):
         raise ValueError("測定範囲が不正です")
-    with Image.open(png) as image:
-        if image.size != (640, 480):
-            raise ValueError("640×480のPNGが必要です")
-        crop = image.convert("RGB").crop(region)
-        pixels = list(crop.get_flattened_data() if hasattr(crop, "get_flattened_data") else crop.getdata())
+    crop = decode_screen(png.read_bytes()).crop(region)
+    pixels = list(crop.get_flattened_data() if hasattr(crop, "get_flattened_data") else crop.getdata())
     result = {"dominant_rgb": Counter(pixels).most_common(6)}
     if colour is not None:
         positions = [x1 + i % (x2 - x1) for i, pixel in enumerate(pixels) if pixel == tuple(colour)]
@@ -189,12 +210,14 @@ def main():
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--serial")
     parser.add_argument("--operate", action="store_true")
+    parser.add_argument("--timeout", type=float, default=3, help="1回の画面遷移の上限秒数")
     sub = parser.add_subparsers(dest="command", required=True)
     signature = sub.add_parser("signature")
     signature.add_argument("png", type=Path)
     signature.add_argument("region", type=int, nargs=4)
     calibrate = sub.add_parser("calibrate")
     calibrate.add_argument("manifest", type=Path)
+    calibrate.add_argument("--out", type=Path, required=True)
     measure = sub.add_parser("metrics")
     measure.add_argument("png", type=Path)
     measure.add_argument("region", type=int, nargs=4)
@@ -226,15 +249,21 @@ def main():
             image_hash((args.manifest.parent / filename).read_bytes(), region)
             for filename in filenames
         })} for name, filenames in source["captures"].items()}
-        profile = {"region": region, "states": states}
+        profile = {"profile_version": 1, "region": region, "states": states,
+                   "calibration": {"method": "rgb-exact", "signatures_sha256": fingerprint([region, states])}}
+        if "applicability" in source:
+            profile["applicability"] = source["applicability"]
         Flow(None, profile)
-        print(json.dumps(profile, ensure_ascii=False, indent=2))
+        studio.write_json(private_output(args.out), profile)
         return
     if args.command == "metrics":
         print(json.dumps(metrics(args.png, args.region, args.rgb)))
         return
     if args.command != "capture-series" and not (args.operate and args.serial):
         parser.error("入力操作には --serial と --operate が必要です")
+    if not math.isfinite(args.timeout) or not 0 < args.timeout <= 120:
+        parser.error("画面遷移の上限は0秒を超え120秒以下です")
+    args.out = private_output(args.out)
     device = studio.Studio(args.adb, args.serial)
     with studio.device_session(device.serial):
         dispatch(args, device, studio.Operations(device, studio.SafetyState.for_device(device.serial),
@@ -249,12 +278,12 @@ def dispatch(args, device, operations):
         flow = Flow(device, json.loads(args.profile.read_text(encoding="utf-8")), operations)
         if args.command == "press":
             flow.sequence(args.from_state, [{"from": args.from_state, "to": args.to_state,
-                                            "keys": args.keys, "hold_ms": args.hold_ms}], args.out)
+                                            "keys": args.keys, "hold_ms": args.hold_ms}], args.out, timeout=args.timeout)
         elif args.command == "select-theme":
-            flow.select(args.name, args.out)
+            flow.select(args.name, args.out, timeout=args.timeout)
         else:
             plan = flow.spec["scenarios"][args.name]
-            flow.sequence(plan["start"], plan["steps"], args.out)
+            flow.sequence(plan["start"], plan["steps"], args.out, timeout=args.timeout)
 
 
 if __name__ == "__main__":

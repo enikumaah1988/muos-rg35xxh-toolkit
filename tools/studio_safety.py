@@ -3,6 +3,8 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+import re
+import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
@@ -22,24 +24,45 @@ def fingerprint(value):
     return digest(json.dumps(value, sort_keys=True).encode("utf-8"))
 
 
+def reject_redirects(root, path):
+    current = root
+    for part in path.relative_to(root).parts:
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise StudioError("unsafe_output", "リンクや再解析ポイントを通る出力は禁止です")
+    if path.resolve() != path:
+        raise StudioError("unsafe_output", "出力先の実パスが一致しません")
+
+
 class SafetyState:
-    def __init__(self, path=None):
+    def __init__(self, path=None, *, repository=None):
         self.path = path
-        self.memory = {"version": 1, "pending": None, "mono": None}
+        self.repository = repository
+        self.memory = {"version": 2, "pending": None, "mono": None, "last_recovery": None}
 
     @classmethod
     def for_device(cls, serial):
-        return cls(Path(__file__).resolve().parent.parent / "local" / "safety" /
-                   (digest(serial.encode("utf-8")) + ".json"))
+        repository = Path(__file__).resolve().parent.parent
+        return cls(repository / "local" / "safety" / (digest(serial.encode("utf-8")) + ".json"),
+                   repository=repository)
 
     def read(self):
         if self.path is None:
             return self.memory.copy()
+        if self.repository is not None:
+            reject_redirects(self.repository, self.path)
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return self.memory.copy()
-        if (not isinstance(data, dict) or data.get("version") != 1
+        if isinstance(data, dict) and data.get("version") == 1 and set(data) == {"version", "pending", "mono"}:
+            data = {**self.memory, "pending": data["pending"]}
+        if (not isinstance(data, dict) or data.get("version") != 2
                 or set(data) != set(self.memory)
                 or (data["pending"] is not None and not isinstance(data["pending"], dict))
                 or (data["mono"] is not None and not isinstance(data["mono"], dict))):
@@ -50,6 +73,8 @@ class SafetyState:
         if self.path is None:
             self.memory = data.copy()
             return
+        if self.repository is not None:
+            reject_redirects(self.repository, self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=self.path.parent, delete=False, mode="w",
                                 encoding="utf-8") as stream:
@@ -68,6 +93,21 @@ class SafetyState:
             temporary.unlink(missing_ok=True)
 
 
+def environment_identity(value):
+    fields = {"board", "os", "build", "storage", "language"}
+    if (not isinstance(value, dict) or set(value) != fields | {"display"}
+            or any(not isinstance(value[key], str) or not value[key].strip() for key in fields)
+            or not isinstance(value["display"], dict) or not value["display"]
+            or any(not isinstance(key, str) or not key.strip() or not isinstance(setting, str)
+                   or not setting.strip() for key, setting in value["display"].items())):
+        raise StudioError("environment_unknown", "端末環境を検証できません")
+    return value
+
+
+def sha256_value(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
 class Operations:
     def __init__(self, backend, state, *, authorised, simulated=False):
         if state.path is None and not simulated:
@@ -75,29 +115,57 @@ class Operations:
         self.backend, self.state, self.authorised = backend, state, authorised
         self.simulated = simulated
 
+    def live_environment(self):
+        board = self.backend.identify()
+        environment = environment_identity(self.backend.environment())
+        if environment["board"] != board:
+            raise StudioError("environment_mismatch", "端末の機種情報が一致しません")
+        return environment
+
+    def require_permission(self):
+        if not self.authorised:
+            raise StudioError("permission_required", "操作許可が必要です")
+
+    def require_approval(self, data, boot_baseline):
+        mono = data["mono"]
+        if not mono or (boot_baseline is not None and mono["baseline"] != boot_baseline):
+            raise StudioError("mono_unverified", "MONO の保全・独立復元確認が必要です")
+        environment = self.live_environment()
+        try:
+            manifest_matches = digest(Path(mono["manifest_path"]).read_bytes()) == mono["baseline"]["manifest_sha256"]
+        except FileNotFoundError:
+            manifest_matches = False
+        if (not manifest_matches or mono["environment"] != environment
+                or mono["device"] != digest(self.backend.serial.encode())):
+            data["mono"] = None
+            self.state.write(data)
+            raise StudioError("mono_expired", "端末環境または保全台帳が変わり、MONO 承認は失効しました")
+
     def ready(self, *, boot_baseline=None):
         data = self.state.read()
         if data["pending"] is not None:
-            raise StudioError("state_unknown", "状態不明です。再照合と再承認が必要です")
-        if not self.authorised:
-            raise StudioError("permission_required", "操作許可が必要です")
-        if not self.simulated:
-            if not data["mono"] or (boot_baseline is not None
-                                    and data["mono"]["baseline"] != boot_baseline):
-                raise StudioError("mono_unverified", "MONO の保全・独立復元確認が必要です")
-        self.backend.identify()
+            code = self.status(data["pending"])
+            raise StudioError(code, "状態不明または復旧専用です。通常操作はできません")
+        self.require_permission()
+        if self.simulated:
+            self.backend.identify()
+        else:
+            self.require_approval(data, boot_baseline)
         return data
+
+    @staticmethod
+    def status(pending):
+        if pending is None:
+            return "ready"
+        return pending.get("status", "state_unknown")
 
     @contextmanager
     def operation(self, risk, *, data, details=None):
-        pending = {"risk": risk, "id": uuid4().hex, "details": details}
+        pending = {"risk": risk, "id": uuid4().hex, "details": details, "status": "state_unknown",
+                   "environment": None if self.simulated else data["mono"]["environment"]}
         data["pending"] = pending
         self.state.write(data)
-
-        def checkpoint():
-            self.state.write(data)
-
-        yield checkpoint
+        yield lambda: self.state.write(data)
         data["pending"] = None
         self.state.write(data)
 
@@ -109,21 +177,36 @@ class Operations:
             action()
             self.backend.screenshot()
 
-    def automatic(self, action, *, recognise_source, verify_destination):
+    def automatic(self, action, *, recognise_source, verify_destination, check=None):
         data = self.ready()
         recognise_source()
+        if check is not None:
+            check()
         with self.operation("automatic", data=data):
+            if check is not None:
+                check()
             action()
-            return verify_destination()
+            if check is not None:
+                check()
+            result = verify_destination()
+            if check is not None:
+                check()
+            return result
 
-    def record_mono(self, baseline, recovery_record, observe):
+    def record_mono(self, baseline, recovery_record, observe, *, manifest):
+        self.require_permission()
         data = self.state.read()
-        if not self.authorised or data["pending"] is not None:
+        if data["pending"] is not None:
             raise StudioError("approval_unavailable", "保全確認を登録できません")
-        self.backend.identify()
-        if observe() != baseline or observe() != baseline:
-            raise StudioError("baseline_mismatch", "現在の MONO と保全内容が一致しません")
-        data["mono"] = {"baseline": baseline, "recovery_record": recovery_record}
+        environment = self.live_environment()
+        if (recovery_record["environment"] != environment or observe() != baseline["files"]
+                or observe() != baseline["files"] or self.live_environment() != environment
+                or digest(manifest.read_bytes()) != baseline["manifest_sha256"]):
+            raise StudioError("baseline_mismatch", "対象環境または保全データが一致しません")
+        data["mono"] = {"baseline": baseline, "recovery_record": recovery_record["sha256"],
+                        "theme_id": recovery_record["theme_id"], "environment": environment,
+                        "manifest_path": str(manifest.resolve()),
+                        "device": digest(self.backend.serial.encode())}
         self.state.write(data)
 
     def inspect(self, observe):
@@ -134,21 +217,75 @@ class Operations:
         observed = observe(pending)
         if observe(pending) != observed:
             raise StudioError("unstable_state", "再照合中に状態が変わりました")
-        return {"pending": pending, "observed": observed,
+        return {"status": self.status(pending), "pending": pending, "observed": observed,
                 "confirmation": fingerprint([pending, observed])}
 
-    def acknowledge(self, confirmation, observe):
-        if not self.authorised:
-            raise StudioError("permission_required", "再承認には操作許可が必要です")
+    def checked_inspection(self, confirmation, observe):
+        self.require_permission()
         inspection = self.inspect(observe)
         if confirmation != inspection["confirmation"]:
             raise StudioError("reconciliation_mismatch", "再照合結果が一致しません")
-        observed = inspection["observed"]
-        if observed.get("artifacts"):
+        if not self.simulated:
+            expected = inspection["pending"].get("environment")
+            if expected is None or self.live_environment() != expected:
+                raise StudioError("environment_mismatch", "中断時の端末環境を確認できません")
+        return inspection
+
+    @staticmethod
+    def restore_hashes(observed):
+        if observed["artifacts"]:
             raise StudioError("restore_artifacts", "復元の残留物があるため操作を再承認できません")
-        if (not observed.get("active_matches", True)
-                or any(item["state"] == "unexpected" for item in observed.get("boot", {}).values())):
+        if not observed["active_matches"] or any(item["state"] == "unexpected"
+                                                 for item in observed["boot"].values()):
             raise StudioError("restore_unrecognised", "復元対象の状態を確認できません")
+        return {path: item["sha256"] for path, item in observed["boot"].items()}
+
+    def acknowledge(self, confirmation, observe, *, input_record=None):
+        inspection = self.checked_inspection(confirmation, observe)
         data = self.state.read()
+        pending = data["pending"]
+        if pending["risk"] == "boot_write":
+            observed = inspection["observed"]
+            hashes = self.restore_hashes(observed)
+            if any(item["state"] != "target" for item in observed["boot"].values()):
+                pending.update(status="recovery_only", approved_hashes=hashes)
+                self.state.write(data)
+                return "recovery_only"
+            recovered = {"id": pending["id"], "confirmation": confirmation, "result": "boot_verified"}
+        else:
+            if (not isinstance(input_record, dict) or input_record.get("confirmation") != confirmation
+                    or input_record.get("keys_released") is not True
+                    or input_record.get("processing_stopped") is not True
+                    or not isinstance(input_record.get("method"), str) or not input_record["method"].strip()):
+                raise StudioError("input_recovery_unverified", "キー解放と残留処理停止の確認記録が必要です")
+            recovered = {"id": pending["id"], "confirmation": confirmation,
+                         "result": "input_verified", "record_sha256": fingerprint(input_record)}
+        data["last_recovery"] = recovered
         data["pending"] = None
         self.state.write(data)
+        return "ready"
+
+    @contextmanager
+    def resume_boot(self, data):
+        pending = data["pending"]
+        pending["status"] = "state_unknown"
+        pending.pop("approved_hashes", None)
+        self.state.write(data)
+        yield lambda: self.state.write(data)
+        pending["status"] = "recovery_only"
+        self.state.write(data)
+
+    def ready_for_boot_recovery(self, baseline, observe):
+        self.require_permission()
+        data = self.state.read()
+        pending = data["pending"]
+        if self.status(pending) != "recovery_only" or pending["risk"] != "boot_write":
+            raise StudioError("recovery_not_approved", "復旧専用操作の再承認が必要です")
+        if not self.simulated:
+            self.require_approval(data, baseline)
+            if data["mono"]["environment"] != pending.get("environment"):
+                raise StudioError("environment_mismatch", "中断時の端末環境を確認できません")
+        hashes = self.restore_hashes(self.inspect(observe)["observed"])
+        if hashes != pending.get("approved_hashes"):
+            raise StudioError("reconciliation_mismatch", "復旧承認後に BMP の状態が変わりました")
+        return data, hashes
