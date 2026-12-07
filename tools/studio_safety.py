@@ -191,7 +191,7 @@ class Operations:
             self.state.write(data)
             raise StudioError("mono_expired", "端末環境または保全台帳が変わり、MONO 承認は失効しました")
 
-    def ready(self, *, boot_baseline=None):
+    def ready(self, *, boot_baseline=None, limited_keys=False):
         data = self.state.read()
         if data["pending"] is not None:
             code = self.status(data["pending"])
@@ -199,7 +199,7 @@ class Operations:
         self.require_permission()
         if self.simulated:
             self.backend.identify()
-        else:
+        elif not limited_keys:
             self.require_approval(data, boot_baseline)
         return data
 
@@ -211,8 +211,9 @@ class Operations:
 
     @contextmanager
     def operation(self, risk, *, data, details=None):
+        identity = None if self.simulated or risk == "limited_keys" else data["mono"]["identity"]
         pending = {"risk": risk, "id": uuid4().hex, "details": details, "status": "state_unknown",
-                   "identity": None if self.simulated else data["mono"]["identity"]}
+                   "identity": identity}
         if self.run_id is not None:
             pending["run_id"] = self.run_id
         data["pending"] = pending
@@ -222,21 +223,23 @@ class Operations:
         data["pending"] = None
         self.state.write(data)
 
-    def manual(self, action, screen, *, check=None):
-        data = self.ready()
-        if digest(self.backend.screenshot()) != screen or digest(self.backend.screenshot()) != screen:
+    def manual(self, action, screen, *, check=None, limited_keys=False):
+        data = self.ready(limited_keys=limited_keys)
+        if (digest(self.backend.screenshot()) != screen
+                or (not limited_keys and digest(self.backend.screenshot()) != screen)):
             raise StudioError("stale_screen", "確認した画面と現在画面が一致しません")
         if check is not None:
             check()
-        with self.operation("manual", data=data):
+        with self.operation("limited_keys" if limited_keys else "manual", data=data):
             if check is not None:
                 check()
             action()
             if check is not None:
                 check()
-            self.backend.screenshot()
+            frame = self.backend.screenshot()
             if check is not None:
                 check()
+            return frame
 
     def automatic(self, action, *, recognise_source, verify_destination, check=None):
         data = self.ready()

@@ -9,11 +9,11 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from studio_device import MARK, Studio
+from studio_device import MARK, Studio, device_session
 from studio_environment import DISPLAY, LANGUAGE, read_environment
 from studio_io import Deadline
 from studio_safety import Operations, SafetyState, StudioError, digest, drawing_conditions, restoration_identity
-from studio_service import Input, StudioService
+from studio_service import Input, Recovery, RecoveryKind, Scenario, Stop, StudioService, Theme
 
 
 class Adb:
@@ -161,6 +161,58 @@ class HardwareTest(unittest.TestCase):
         with self.assertRaises(StudioError) as raised:
             device.press(("a",), 120)
         self.assertEqual(raised.exception.code, "phase_read_only")
+
+    def test_limited_keys_share_lock_and_preserve_unfinished_input(self):
+        adb = Adb()
+        frame = png("RGB")
+        boot_id = b"12345678-1234-5678-abcd-123456789abc"
+        sent = []
+        fail_input = False
+
+        def runner(args, **options):
+            command = args[-1]
+            if "pidof muinput" in command:
+                sent.append(command)
+                adb.marker = not fail_input
+            elif "fbgrab" in command:
+                adb.payload = base64.b64encode(frame)
+            elif "boot_id" in command:
+                adb.payload = boot_id
+            else:
+                adb.payload = b"rg35xx-h"
+            return adb(args, **options)
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = SafetyState(Path(directory) / "ledger.json", serial="unit")
+            with patch.object(SafetyState, "for_device", return_value=state):
+                device = Studio(serial="unit", runner=runner, allow_keys=True)
+                operations = Operations(device, state, authorised=True)
+                service = StudioService(device, operations)
+                request = Input(("down",), digest(frame))
+                for blocked in (Theme(), Scenario(), Recovery(RecoveryKind.RESTORE)):
+                    self.assertEqual(service.execute(blocked).code, "phase_read_only")
+                with device_session("unit"):
+                    self.assertEqual(service.execute(request).code, "device_busy")
+                service.execute(Stop())
+                self.assertEqual(service.execute(request).code, "cancelled")
+                service.execute(Stop(resume=True))
+                self.assertEqual(sent, [])
+                self.assertTrue(service.execute(request).ok)
+                self.assertEqual(len(sent), 1)
+                self.assertIn(boot_id.decode(), sent[0])
+                self.assertIn("down 0", sent[0])
+                self.assertIsNone(state.read()["mono"])
+                self.assertIsNone(state.read()["pending"])
+
+                fail_input = True
+                self.assertEqual(service.execute(request).code, "input_uncertain")
+                self.assertEqual(state.read()["pending"]["risk"], "limited_keys")
+                adb.marker = True
+                fail_input = False
+                reconnected = Studio(serial="unit", runner=runner, allow_keys=True)
+                reopened = StudioService(reconnected, Operations(reconnected, state, authorised=True))
+                self.assertEqual(reopened.execute(request).code, "state_unknown")
+                self.assertEqual(len(sent), 2)
 
     def test_rgb_rgba_and_read_only_capture_command(self):
         adb = Adb()

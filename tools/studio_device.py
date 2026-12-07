@@ -158,12 +158,21 @@ class Studio:
     physical_backend = True
 
     def __init__(self, adb="adb", serial=None, runner=subprocess.run, *,
-                 environment_probe: EnvironmentProbe | None = None):
+                 environment_probe: EnvironmentProbe | None = None, allow_keys=False, cancelled=None):
+        if allow_keys and not serial:
+            raise StudioError("permission_required", "キー入力には明示した端末が必要です")
         self.adb, self.runner = adb, runner
         self.environment_probe = environment_probe
         self.deadline = None
-        self.cancelled = None
+        self.cancelled = cancelled
         self.serial, self.transport_id = self.usb_binding(serial)
+        self.key_boot_id = None
+        if allow_keys:
+            self.identify()
+            boot_id = self.shell("cat /proc/sys/kernel/random/boot_id").decode("ascii").strip()
+            if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot_id):
+                raise StudioError("device_selection", "端末の起動識別子を確認できません")
+            self.key_boot_id = boot_id
 
     def usb_binding(self, requested):
         try:
@@ -246,8 +255,17 @@ class Studio:
 
     def input_shell(self, command):
         self.require_changes_allowed()
+        self._send_input(command)
+
+    def _send_input(self, command):
         try:
             self.shell(command)
+        except ConnectionError:
+            raise
+        except StudioError as error:
+            if error.code == "device_disconnected":
+                raise
+            raise StudioError("input_uncertain", "端末操作の完了を確認できません") from error
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             # 端末側で実行済みの可能性があるため、呼び出し側は再送しない。
             raise StudioError("input_uncertain", "端末操作の完了を確認できません") from error
@@ -288,7 +306,7 @@ class Studio:
         down = shlex.quote("\n".join(f"{key} 1" for key in keys))
         up = shlex.quote("\n".join(f"{key} 0" for key in keys))
         # まとめて送信し、通常の成功はキー解放の成功まで確認する。
-        self.input_shell(
+        command = (
             'set -- $(pidof muinput); [ "$#" -eq 1 ] || exit 1; '
             'exe=$(readlink "/proc/$1/exe"); case "$exe" in /opt/muos/*) ;; *) exit 1 ;; esac; '
             f'test -S /run/muinput/remote.sock && release={up} && '
@@ -297,6 +315,17 @@ class Studio:
             f'"$exe" --send {down} && sleep {hold_ms / 1000:.3f} && '
             '"$exe" --send "$release" && trap - EXIT'
         )
+
+        if self.physical_backend and self.key_boot_id is not None:
+            # transport の再照合に加え、送信先のシェル内で起動識別子と機種を検査する。
+            self._send_input(
+                'test "$(cat /proc/sys/kernel/random/boot_id)" = '
+                f'{shlex.quote(self.key_boot_id)} && '
+                'test "$(cat /opt/muos/device/config/board/name)" = rg35xx-h && '
+                f'( {command} )'
+            )
+        else:
+            self.input_shell(command)
 
     def picker(self):
         self.input_shell("pidof muxlaunch >/dev/null && . /opt/muos/script/var/service.sh && FRONTEND restart muxtheme")

@@ -1,12 +1,11 @@
 """Device Studio の Windows GUI。"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from io import BytesIO
 from pathlib import Path
 import sys
 from uuid import uuid4
 
-from PIL import Image, ImageChops
+from PIL import ImageChops
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
@@ -14,8 +13,9 @@ from PySide6.QtWidgets import (
     QLabel, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from studio_device import Studio
 from studio_mock import MockDevice
-from studio_io import REPOSITORY
+from studio_io import REPOSITORY, decode_screen
 from studio_safety import digest
 from studio_service import (
     Backup, CaptureSeries, Input, Read, ReadKind, Recovery, RecoveryKind, Scenario,
@@ -24,10 +24,12 @@ from studio_service import (
 
 
 class StudioWindow(QWidget):
-    def __init__(self, device):
+    def __init__(self, device, *, device_factory=None):
         super().__init__()
         self.device = device
-        self.service = StudioService(device, simulated=device is not None, audit=True, connected=False)
+        self.service = StudioService(device, simulated=device is not None, audit=True, connected=False,
+                                     device_factory=device_factory)
+        self.can_connect = device is not None or device_factory is not None
         self.operations = self.service.operations
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="studio-device")
         self.pending = None
@@ -46,7 +48,7 @@ class StudioWindow(QWidget):
         self.read_widgets = []
         self.poller = QTimer(self, interval=15)
         self.poller.timeout.connect(self.poll_worker)
-        self.timer = QTimer(self, interval=500)
+        self.timer = QTimer(self, interval=1100)
         self.timer.timeout.connect(self.live_frame)
         self.setWindowTitle("muOS Device Studio")
         self.setStyleSheet("""
@@ -82,11 +84,11 @@ class StudioWindow(QWidget):
         root.addWidget(title)
         device_group, device_layout = self.group("Device / 端末")
         root.addWidget(device_group)
-        status = QLabel("モックモード ｜ USB 未接続 ｜ 合成データ" if device is not None else
+        self.device_label = QLabel("モックモード ｜ USB 未接続 ｜ 合成データ" if device is not None else
                         "実機モード ｜ 未接続 ｜ 環境情報未取得")
-        status.setWordWrap(True)
-        status.setStyleSheet("color: #9af1dc; padding-bottom: 8px;")
-        device_layout.addWidget(status)
+        self.device_label.setWordWrap(True)
+        self.device_label.setStyleSheet("color: #9af1dc; padding-bottom: 8px;")
+        device_layout.addWidget(self.device_label)
         self.connection_button = self.button("接続確認", self.toggle_connection)
         device_layout.addWidget(self.connection_button)
 
@@ -196,11 +198,15 @@ class StudioWindow(QWidget):
         evidence = self.button("画面と操作証跡を保存", self.save_evidence)
         log_layout.addWidget(evidence)
         self.read_widgets.append(evidence)
+        if device is None:
+            settings.hide()
+            recovery.hide()
+            self.series.hide()
         self.update_controls()
         if device is not None:
             self.toggle_connection()
         else:
-            self.note("実機は未接続です。環境取得の確認を待っています。")
+            self.note("実機は未接続です。対象端末をUSB接続して接続確認を選んでください。")
 
     def fit_to_work_area(self, available=None):
         available = self.screen().availableGeometry() if available is None else available
@@ -253,12 +259,12 @@ class StudioWindow(QWidget):
             widget.setEnabled(idle and connected and not stopped)
         self.hold.setEnabled(writable and self.combination.isChecked())
         self.send_keys.setEnabled(writable and bool(self.selected_keys))
-        self.connection_button.setEnabled(self.device is not None and idle and not stopped)
+        self.connection_button.setEnabled(self.can_connect and idle and not stopped)
         self.connection_button.setText("切断" if connected else "接続確認")
         self.restore_button.setEnabled(writable and self.backup)
         self.rollback.setEnabled(writable and self.previous_theme is not None)
         self.stop_button.setEnabled((connected or self.connecting) and not stopped)
-        self.resume_button.setEnabled(self.device is not None and idle and stopped)
+        self.resume_button.setEnabled(self.can_connect and idle and stopped)
         self.live.setEnabled(connected and not stopped and not self.closing)
         labels = {"ready": "操作可能", "state_unknown": "状態不明・入力禁止",
                   "recovery_only": "復旧専用", "disconnected": "未接続",
@@ -269,7 +275,7 @@ class StudioWindow(QWidget):
         self.safety_label.setText(f"安全状態　{status}{busy}{stop}")
 
     def toggle_connection(self):
-        if self.device is None or self.pending is not None or self.closing or self.service.cancelled.is_set():
+        if not self.can_connect or self.pending is not None or self.closing or self.service.cancelled.is_set():
             return
         self.connecting = not self.service.connected
         self.callback = self.connection_finished
@@ -278,13 +284,19 @@ class StudioWindow(QWidget):
         self.update_controls()
         self.poller.start()
 
-    def connection_finished(self, _result):
+    def connection_finished(self, result):
         if self.service.connected:
-            self.submit(Read(ReadKind.STATUS), self.populate)
+            if self.service.simulated:
+                self.submit(Read(ReadKind.STATUS), self.populate)
+            else:
+                self.device_label.setText(f"実機モード ｜ USB 接続済み ｜ {result.target['board']}")
+                self.submit(Read(ReadKind.SCREEN))
         else:
             self.clear_view()
 
     def clear_view(self):
+        if not self.service.simulated:
+            self.device_label.setText("実機モード ｜ 未接続")
         self.frame = self.reference = None
         self.frames = []
         self.current_theme = self.previous_theme = None
@@ -329,7 +341,7 @@ class StudioWindow(QWidget):
                 self.frame = result.frame
                 self.show_frame()
             if not result.ok:
-                self.note(f"モック操作を停止しました [{result.code}] {result.run_id[:8]}")
+                self.note(f"操作に失敗しました [{result.code}] {result.run_id[:8]}")
                 if self.service.connected:
                     self.sync_theme()
                 else:
@@ -405,6 +417,10 @@ class StudioWindow(QWidget):
             self.select_theme(self.previous_theme)
 
     def save_png(self):
+        if not self.service.simulated:
+            path = REPOSITORY / "local" / "device-data" / f"screen-{uuid4().hex}.png"
+            self.submit(Read(ReadKind.SCREEN, path), lambda _: self.note(f"PNG を保存 {path.name}"))
+            return
         name, _ = QFileDialog.getSaveFileName(self, "モック画面を保存", "mock-screen.png", "PNG (*.png)")
         if name:
             self.submit(Read(ReadKind.SCREEN, Path(name)), lambda _: self.note("PNG を保存"))
@@ -434,7 +450,7 @@ class StudioWindow(QWidget):
         if self.reference is None or self.frame is None:
             self.result.setText("先に比較元を設定してください。")
             return
-        with Image.open(BytesIO(self.reference)) as reference, Image.open(BytesIO(self.frame)) as current:
+        with decode_screen(self.reference) as reference, decode_screen(self.frame) as current:
             diff = ImageChops.difference(reference, current)
             pixels = diff.get_flattened_data() if hasattr(diff, "get_flattened_data") else diff.getdata()
             changed = sum(pixel != (0, 0, 0) for pixel in pixels)
@@ -483,11 +499,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preview", type=Path, help="モック GUI の画面を PNG に保存")
     parser.add_argument("--mode", choices=("mock", "device"), default="mock")
+    parser.add_argument("--adb", default="adb")
+    parser.add_argument("--serial", help="操作対象のADBシリアル")
+    parser.add_argument("--operate", action="store_true", help="指定端末へのキー入力を許可")
     args = parser.parse_args()
+    if args.operate and (args.mode != "device" or not args.serial):
+        parser.error("--operate には --mode device と --serial が必要です")
     app = QApplication(sys.argv[:1])
     if args.preview and args.mode != "mock":
         parser.error("プレビューはモックモードのみ利用できます")
-    window = StudioWindow(MockDevice() if args.mode == "mock" else None)
+    if args.mode == "mock":
+        window = StudioWindow(MockDevice())
+    else:
+        def create_device(cancelled):
+            return Studio(args.adb, args.serial, allow_keys=args.operate, cancelled=cancelled)
+        window = StudioWindow(None, device_factory=create_device)
     window.resize(1120, 780)
     window.show()
     window.windowHandle().screenChanged.connect(lambda _screen: window.fit_to_work_area())

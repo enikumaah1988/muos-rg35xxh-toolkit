@@ -128,12 +128,14 @@ def report(result):
 
 
 class StudioService:
-    def __init__(self, device=None, operations=None, *, simulated=False, audit=False, connected=True):
+    def __init__(self, device=None, operations=None, *, simulated=False, audit=False, connected=True,
+                 device_factory=None):
         if simulated and isinstance(device, backend.Studio):
             raise ValueError("ADB バックエンドにモック権限は使えません")
         if device is not None and operations is None and not simulated:
             raise ValueError("実機バックエンドには永続安全台帳が必要です")
         self.device = device
+        self.device_factory = device_factory
         self.operations = operations or (
             Operations(device, SafetyState(), authorised=True, simulated=True) if device else None
         )
@@ -173,16 +175,24 @@ class StudioService:
         try:
             if connect:
                 self.check_cancelled()
+                if self.device_factory is not None:
+                    self.device = self.device_factory(self.cancelled.is_set)
+                    self.operations = Operations(
+                        self.device, SafetyState.for_device(self.device.serial),
+                        authorised=self.device.key_boot_id is not None,
+                    )
                 serial = self.validate_binding()
                 with (nullcontext() if self.simulated else backend.device_session(serial)):
                     scope = getattr(self.device, "cancellation_scope", None)
                     with scope(self.cancelled.is_set) if scope else nullcontext():
-                        self.device.identify()
+                        result.target["board"] = self.device.identify()
                         self.check_cancelled()
                 self.connected = True
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             result.ok, result.code = False, backend.error_code(error)
         finally:
+            if not self.connected and self.device_factory is not None:
+                self.device = self.operations = None
             self.phase = None
             result.safety = self.safety_status()
             self.busy.release()
@@ -225,7 +235,10 @@ class StudioService:
                 KeyboardInterrupt) as error:
             result.ok = False
             result.code = "interrupted" if isinstance(error, KeyboardInterrupt) else backend.error_code(error)
-            if isinstance(error, ConnectionError) or result.code == "device_disconnected":
+            if (isinstance(error, ConnectionError)
+                    or result.code in ("device_disconnected", "input_uncertain")
+                    or (isinstance(self.device, backend.Studio)
+                        and result.code in ("adb_failed", "adb_timeout", "remote_failed"))):
                 self.connected = False
             if isinstance(error, KeyboardInterrupt):
                 self.cancelled.set()
@@ -260,7 +273,8 @@ class StudioService:
         except (OSError, ValueError, StudioError):
             return "state_unavailable"
         state = self.operations.status(data["pending"])
-        if state == "ready" and self.connected and not self.simulated:
+        if (state == "ready" and self.connected and not self.simulated
+                and not self.limited_keys_allowed()):
             return "read_only"
         return "disconnected" if not self.connected and state == "ready" else state
 
@@ -303,9 +317,14 @@ class StudioService:
         self.check_cancelled()
         return frame
 
+    def limited_keys_allowed(self):
+        return (isinstance(self.device, backend.Studio) and self.device.key_boot_id is not None
+                and self.operations.authorised)
+
     def perform(self, request, result):
         if isinstance(self.device, backend.Studio) and (
-            isinstance(request, (Input, Theme, Scenario))
+            isinstance(request, (Theme, Scenario))
+            or (isinstance(request, Input) and not self.limited_keys_allowed())
             or (isinstance(request, Recovery) and request.kind is not RecoveryKind.INSPECT)
         ):
             self.device.require_changes_allowed()
@@ -313,7 +332,8 @@ class StudioService:
             self.read_request(request, result)
         elif isinstance(request, Input):
             self.validate_input(request)
-            self.manual(lambda: self.press(request.keys, request.hold_ms), request.screen_sha256, result)
+            self.manual(lambda: self.press(request.keys, request.hold_ms), request.screen_sha256, result,
+                        limited_keys=self.limited_keys_allowed())
         elif isinstance(request, (Theme, Scenario)):
             self.run_workflow(request, result)
         elif isinstance(request, Backup):
@@ -385,8 +405,10 @@ class StudioService:
     def press(self, keys, hold_ms):
         self.device.press(keys, hold_ms)
 
-    def manual(self, action, screen, result):
-        self.operations.manual(action, screen, check=self.check_cancelled)
+    def manual(self, action, screen, result, *, limited_keys=False):
+        frame = self.operations.manual(action, screen, check=self.check_cancelled, limited_keys=limited_keys)
+        if limited_keys:
+            result.frame = frame
         result.confirmed_steps = 1
         if self.simulated:
             result.frame = self.capture()

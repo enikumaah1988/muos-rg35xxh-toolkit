@@ -109,7 +109,7 @@ class GuiTest(unittest.TestCase):
             button.click()
             self.wait_idle()
             tap.assert_called_once_with("down")
-        self.assertIn("モック操作を停止", win.log.toPlainText())
+        self.assertIn("操作に失敗", win.log.toPlainText())
         self.assertTrue(win.isVisible())
         self.assertIsNotNone(win.operations.state.read()["pending"])
 
