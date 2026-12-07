@@ -33,6 +33,19 @@ def decode_screen(data):
     try:
         if not data.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"):
             raise ValueError("PNG の終端がありません")
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("PNG のシグネチャが不正です")
+        offset = 8
+        while offset + 12 <= len(data):
+            size = int.from_bytes(data[offset:offset+4], "big")
+            kind = data[offset+4:offset+8]
+            offset += 12 + size
+            if kind == b"IEND":
+                if size != 0 or offset != len(data):
+                    raise ValueError("PNG 終端後に余分なデータがあります")
+                break
+        else:
+            raise ValueError("PNG のチャンクが不完全です")
         with Image.open(BytesIO(data), formats=["PNG"]) as image:
             if image.size != (640, 480):
                 raise ValueError("原寸640×480のPNGが必要です")

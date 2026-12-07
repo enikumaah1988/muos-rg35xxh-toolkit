@@ -23,7 +23,7 @@ catalogue = load("catalogue-preview")
 
 
 class MockAdb:
-    def __init__(self, devices=b"unit\tdevice usb:1-1\r\nemulator-1\tdevice usb:1-2\r\n"):
+    def __init__(self, devices=b"unit\tdevice usb:1-1 transport_id:1\r\nemulator-1\tdevice transport_id:2\r\n"):
         self.devices = devices
         self.commands = []
         self.payload = None
@@ -32,6 +32,8 @@ class MockAdb:
         self.commands.append(argv)
         if argv[-2:] == ["devices", "-l"]:
             output = self.devices
+        elif argv[-1] == "get-serialno":
+            output = b"unit\n"
         else:
             command = argv[-1]
             if self.payload is not None:
@@ -62,10 +64,10 @@ class StudioTest(unittest.TestCase):
         device = studio.Studio(runner=mock)
         self.assertEqual(device.identify(), "rg35xx-h")
         self.assertEqual(device.themes(), ["MONO", "RETRO"])
-        self.assertEqual(mock.commands[-1][1:4], ["-s", "unit", "shell"])
+        self.assertEqual(mock.commands[-1][1:4], ["-t", "1", "shell"])
 
     def test_ambiguous_or_missing(self):
-        for rows in (b"", b"a\tdevice usb:1-1\nb\tdevice usb:1-2\n", b"unit\toffline\n", b"192.0.2.1:5555\tdevice\n", b"unit\tdevice transport_id:1\n"):
+        for rows in (b"", b"a\tdevice usb:1-1\nb\tdevice usb:1-2\n", b"unit\toffline\n", b"192.0.2.1:5555\tdevice\n", b"unit\tdevice\n"):
             with self.assertRaises(RuntimeError):
                 studio.Studio(runner=MockAdb(rows))
 
@@ -115,7 +117,7 @@ class StudioTest(unittest.TestCase):
 
     def test_standard_commands_and_key_allowlist(self):
         mock = MockAdb()
-        device = studio.Studio(runner=mock)
+        device = SyntheticStudio(runner=mock)
         device.picker()
         self.assertIn("FRONTEND restart muxtheme", mock.commands[-1][-1])
         device.key("b")
@@ -147,7 +149,7 @@ class StudioTest(unittest.TestCase):
         operation_commands = []
         device.read = state.__getitem__
         def transfer(*args):
-            self.assertEqual(args[:3], ("-s", "unit", "push"))
+            self.assertEqual(args[:3], ("-t", "1", "push"))
             state[args[-1]] = Path(args[-2]).read_bytes()
         def execute(command):
             operation_commands.append(command)
@@ -159,6 +161,7 @@ class StudioTest(unittest.TestCase):
                     state[path] = state[staged]
             return b""
         device.identify = lambda: "rg35xx-h"
+        device.require_connection = lambda: None
         device.run, device.shell = transfer, execute
         with tempfile.TemporaryDirectory() as d:
             source = Path(d)

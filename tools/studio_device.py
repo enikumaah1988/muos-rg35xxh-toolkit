@@ -14,6 +14,7 @@ from uuid import uuid4
 from typing import NotRequired, Protocol, TypedDict
 
 from studio_io import decode_screen
+from studio_environment import BOOT_SOURCE, read_environment
 from studio_safety import StudioError, digest
 
 ACTIVE = "/opt/muos/config/theme/active"
@@ -101,7 +102,7 @@ def validate_bmp(data):
         raise ValueError("非圧縮 640×480 BMP の形式または画素データが不正です")
 
 
-BOOT_MOUNT = """awk '$1=="/dev/mmcblk0p2" && $2=="/mnt/boot" && $3=="vfat" {ok=1} END {exit !ok}' /proc/mounts"""
+BOOT_MOUNT = f"""awk '$1=="{BOOT_SOURCE}" && $2=="/mnt/boot" && $3=="vfat" {{ok=1}} END {{exit !ok}}' /proc/mounts"""
 
 
 class EnvironmentObservation(TypedDict):
@@ -162,20 +163,43 @@ class Studio:
         self.environment_probe = environment_probe
         self.deadline = None
         self.cancelled = None
-        # -l の usb: 属性でTCP、エミュレーター、USBを識別できない端末を除外する。
-        rows = self.run("devices", "-l").decode().splitlines()
-        devices = [match[1] for row in rows
-                   if (match := re.fullmatch(r"\s*([A-Za-z0-9_-]+)\s+device\s+(.+)", row))
-                   and not match[1].startswith("emulator-")
-                   and any(field.startswith("usb:") and len(field) > 4 for field in match[2].split())]
-        if (serial and serial not in devices) or (not serial and len(devices) != 1):
-            raise StudioError("device_selection", "対象のUSB端末を一意に選択できません")
-        self.serial = serial or devices[0]
+        self.serial, self.transport_id = self.usb_binding(serial)
+
+    def usb_binding(self, requested):
+        try:
+            rows = self.run("devices", "-l").decode("utf-8").splitlines()
+            usb = self.run("-d", "get-serialno").decode("ascii").strip()
+            matching = [row.split() for row in rows if row.split() and row.split()[0] == usb]
+            if (not re.fullmatch(r"[A-Za-z0-9_-]+", usb) or usb.startswith("emulator-")
+                    or (requested is not None and requested != usb) or len(matching) != 1
+                    or matching[0][1:2] != ["device"]):
+                raise ValueError("USB 対象を一意に確認できません")
+            ids = [field.removeprefix("transport_id:") for field in matching[0][2:]
+                   if field.startswith("transport_id:")]
+            if len(ids) != 1 or not re.fullmatch(r"[1-9][0-9]*", ids[0]):
+                raise ValueError("transport ID を確認できません")
+            if self.run("-t", ids[0], "get-serialno").decode("ascii").strip() != usb:
+                raise ValueError("transport ID と USB 選択が一致しません")
+            return usb, ids[0]
+        except (UnicodeError, ValueError, subprocess.CalledProcessError) as error:
+            raise StudioError("device_selection", "対象のUSB端末を一意に選択できません") from error
+
+    def require_connection(self):
+        try:
+            binding = self.usb_binding(self.serial)
+        except StudioError as error:
+            if error.code != "device_selection":
+                raise
+            raise StudioError("device_disconnected", "選択済みのUSB接続を確認できません") from error
+        if binding != (self.serial, self.transport_id):
+            raise StudioError("device_disconnected", "接続が変更されました。端末を選択し直してください")
 
     def environment(self):
-        if self.environment_probe is None:
-            raise StudioError("environment_unknown", "OS・SD 構成・表示条件の取得方法が未検証です")
-        return self.environment_probe(self)
+        return (self.environment_probe or read_environment)(self)
+
+    def require_changes_allowed(self):
+        if self.physical_backend:
+            raise StudioError("phase_read_only", "Phase 2 の実機操作は読み取り専用です")
 
     @contextmanager
     def time_budget(self, deadline):
@@ -212,7 +236,8 @@ class Studio:
         return output
 
     def shell(self, command):
-        raw = self.run("-s", self.serial, "shell", "( " + command + " ) && printf '\\n" + MARK + "\\n'")
+        self.require_connection()
+        raw = self.run("-t", self.transport_id, "shell", "( " + command + " ) && printf '\\n" + MARK + "\\n'")
         report = raw.replace(b"\r", b"")
         body, mark, remainder = report.rpartition(("\n" + MARK + "\n").encode())
         if not mark or remainder:
@@ -220,6 +245,7 @@ class Studio:
         return body
 
     def input_shell(self, command):
+        self.require_changes_allowed()
         try:
             self.shell(command)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -236,11 +262,14 @@ class Studio:
         return base64.b64decode(b"".join(self.shell("base64 " + shlex.quote(path)).split()), validate=True)
 
     def screenshot(self):
-        payload = self.shell(
-            'f=$(mktemp /tmp/device-studio-cap-XXXXXX) || exit 1; trap \'rm -f "$f"\' EXIT; '
-            'fbgrab -a -w 640 -h 480 "$f" >/dev/null 2>&1 && base64 "$f"'
-        )
-        png = base64.b64decode(b"".join(payload.split()), validate=True)
+        payload = self.shell("set -o pipefail && fbgrab -a -w 640 -h 480 /dev/stdout 2>&- | base64")
+        try:
+            encoded = b"".join(payload.splitlines())
+            png = base64.b64decode(encoded, validate=True)
+            if base64.b64encode(png) != encoded:
+                raise ValueError("Base64 の表記が不正です")
+        except ValueError as error:
+            raise StudioError("invalid_png", "画面データの Base64 が不正です") from error
         decode_screen(png)
         return png
 
@@ -335,6 +364,7 @@ class Studio:
         return self.baseline()
 
     def restore_boot(self, source, expected, operations):
+        self.require_changes_allowed()
         if operations.backend is not self:
             raise StudioError("binding_mismatch", "復元対象と操作許可が一致しません")
         if len(expected) != 2 or any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in expected):
@@ -359,6 +389,7 @@ class Studio:
             self.restore_from_bytes(originals, details, current, checkpoint)
 
     def recover_boot(self, source, operations):
+        self.require_changes_allowed()
         if operations.backend is not self:
             raise StudioError("binding_mismatch", "復旧対象と操作許可が一致しません")
         baseline, originals = load_baseline(source)
@@ -381,6 +412,7 @@ class Studio:
                                details["files"], details["active"], current, checkpoint)
 
     def apply_restore(self, stage, local, files, active, current, checkpoint):
+        self.require_changes_allowed()
         self.shell(f"umask 077 && mkdir {stage}")
         for i, (path, entry) in enumerate(files.items()):
             if current[path] == entry["target"]:
@@ -390,7 +422,8 @@ class Studio:
             staged = f"{stage}/{i}.bmp"
             entry["phase"] = "staging"
             checkpoint()
-            self.run("-s", self.serial, "push", str(local / f"{i}.bmp"), staged)
+            self.require_connection()
+            self.run("-t", self.transport_id, "push", str(local / f"{i}.bmp"), staged)
             if digest(self.read(staged)) != entry["target"]:
                 raise StudioError("restore_transfer", "転送データに差分があります")
             entry["phase"] = "staged"

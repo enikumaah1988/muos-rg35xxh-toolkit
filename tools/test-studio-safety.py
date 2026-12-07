@@ -75,6 +75,12 @@ def recovery_record(confirmation):
 
 
 class RestoreModel(studio.Studio):
+    physical_backend = False
+    transport_id = "1"
+
+    def require_connection(self):
+        pass
+
     def __init__(self):
         self.serial = "synthetic"
         self.before = b"previous BMP"
@@ -530,7 +536,9 @@ with Operations(None, state, authorised=True).resume_boot(state.read()):
 
         def runner(args, **kwargs):
             if args[-2:] == ["devices", "-l"]:
-                return subprocess.CompletedProcess(args, 0, b"synthetic device usb:1-1\n")
+                return subprocess.CompletedProcess(args, 0, b"synthetic device usb:1-1 transport_id:1\n")
+            if args[-1] == "get-serialno":
+                return subprocess.CompletedProcess(args, 0, b"synthetic\n")
             self.assertAlmostEqual(kwargs["timeout"], 1.25)
             clock[0] = 102.0
             return subprocess.CompletedProcess(args, 0, b"late success")
@@ -599,7 +607,9 @@ with Operations(None, state, authorised=True).resume_boot(state.read()):
             with self.subTest(length=len(broken)):
                 def runner(args, **kwargs):
                     if args[-2:] == ["devices", "-l"]:
-                        output = b"synthetic device usb:1-1\n"
+                        output = b"synthetic device usb:1-1 transport_id:1\n"
+                    elif args[-1] == "get-serialno":
+                        output = b"synthetic\n"
                     elif "board/name" in args[-1]:
                         output = b"rg35xx-h\n" + studio.MARK.encode() + b"\n"
                     else:

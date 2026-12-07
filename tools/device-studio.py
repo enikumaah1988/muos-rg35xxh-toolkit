@@ -19,7 +19,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("identify", "theme-picker"):
         sub.add_parser(name)
-    for name in ("settings", "themes", "inspect-recovery"):
+    for name in ("settings", "themes", "environment", "inspect-recovery"):
         sub.add_parser(name).add_argument("path", type=Path)
     sub.choices["theme-picker"].add_argument("--screen-sha256", required=True)
     p = sub.add_parser("verify-mono")

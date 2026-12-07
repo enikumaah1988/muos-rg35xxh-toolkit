@@ -20,6 +20,7 @@ class ReadKind(str, Enum):
     IDENTIFY = "identify"
     STATUS = "status"
     SETTINGS = "settings"
+    ENVIRONMENT = "environment"
     THEMES = "themes"
     VERIFY_THEME = "theme-verify"
     SCREEN = "screenshot"
@@ -303,6 +304,11 @@ class StudioService:
         return frame
 
     def perform(self, request, result):
+        if isinstance(self.device, backend.Studio) and (
+            isinstance(request, (Input, Theme, Scenario))
+            or (isinstance(request, Recovery) and request.kind is not RecoveryKind.INSPECT)
+        ):
+            self.device.require_changes_allowed()
         if isinstance(request, Read):
             self.read_request(request, result)
         elif isinstance(request, Input):
@@ -345,6 +351,10 @@ class StudioService:
             result.value = {"active": self.active_theme(), "themes": self.theme_names()}
             if output is not None:
                 backend.write_json(output, result.value)
+        elif kind is ReadKind.ENVIRONMENT:
+            if output is None or self.simulated:
+                raise ValueError("実機環境情報にはローカル保存先が必要です")
+            backend.write_json(output, self.device.environment())
         elif kind is ReadKind.SETTINGS:
             result.value = ({"theme": self.device.theme} if self.simulated else
                             {k: self.device.read(p).decode().strip() for k, p in backend.SETTINGS.items()})

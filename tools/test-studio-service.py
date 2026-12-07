@@ -20,6 +20,18 @@ from studio_safety import Operations, SafetyState, StudioError, digest
 from studio_service import CaptureSeries, Input, Read, ReadKind, Stop, StudioService
 
 
+def usb_runner(args, **kwargs):
+    if args[-2:] == ["devices", "-l"]:
+        output = b"unit device usb:1-1 transport_id:1\n"
+    elif args[-1] == "get-serialno":
+        output = b"unit\n"
+    elif "board/name" in args[-1]:
+        output = b"rg35xx-h\n__DEVICE_STUDIO_OK__\n"
+    else:
+        output = b""
+    return subprocess.CompletedProcess(args, 0, output)
+
+
 class ServiceTest(unittest.TestCase):
     def test_cli_and_gui_input_share_request_and_result(self):
         cli = runpy.run_path(str(Path(__file__).with_name("device-studio.py")))
@@ -48,7 +60,7 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(service.execute(Input(("reboot",), request.screen_sha256)).code, "invalid_data")
 
     def test_device_backend_cannot_attach_with_simulated_permissions(self):
-        runner = Mock(return_value=subprocess.CompletedProcess([], 0, b"unit device usb:1-1\n"))
+        runner = Mock(side_effect=usb_runner)
         real = Studio(runner=runner)
         with self.assertRaises(ValueError):
             StudioService(real, simulated=True)
@@ -57,7 +69,7 @@ class ServiceTest(unittest.TestCase):
         with self.assertRaises(StudioError) as error:
             real.environment()
         self.assertEqual(error.exception.code, "environment_unknown")
-        runner.assert_called_once()
+        self.assertEqual(runner.call_count, 11)
 
     def test_stop_latches_and_busy_calls_do_not_queue(self):
         device = MockDevice()
@@ -136,7 +148,7 @@ class ServiceTest(unittest.TestCase):
 
 
     def test_binding_rejects_foreign_object_and_ledger_before_transport(self):
-        runner = Mock(return_value=subprocess.CompletedProcess([], 0, b"unit device usb:1-1\n"))
+        runner = Mock(side_effect=usb_runner)
         first, second = Studio(runner=runner), Studio(runner=runner)
         own = SafetyState.for_device(first.serial)
         foreign = SafetyState.for_device("other")
@@ -150,7 +162,7 @@ class ServiceTest(unittest.TestCase):
         service = StudioService(first, Operations(first, own, authorised=False))
         first.serial = "changed"
         self.assertEqual(service.execute(Read(ReadKind.IDENTIFY)).code, "binding_mismatch")
-        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(runner.call_count, 6)
 
     def test_connection_loss_retains_journal_and_audit_links_recovery(self):
         device = MockDevice()
