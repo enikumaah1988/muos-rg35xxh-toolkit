@@ -12,6 +12,9 @@ class MockDevice:
         self.theme = self.themes[1]
         self.cursor = 0
 
+    def identify(self):
+        return "mock"
+
     def tap(self, key):
         if key not in self.keys:
             raise ValueError("未対応のキー")

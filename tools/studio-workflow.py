@@ -27,9 +27,10 @@ def image_hash(data, rect):
 
 
 class Flow:
-    def __init__(self, device, spec):
+    def __init__(self, device, spec, operations=None):
         self.device = device
         self.spec = spec
+        self.operations = operations
         self.rect = tuple(spec["region"])
         x1, y1, x2, y2 = self.rect
         if not (0 <= x1 < x2 <= 640 and 0 <= y1 < y2 <= 480 and (x2-x1)*(y2-y1) >= 16000):
@@ -54,20 +55,31 @@ class Flow:
     def require(self, state):
         for _ in range(2):
             actual, png = self.capture()
-            if actual != state:
+            if actual is None or actual != state:
                 raise studio.StudioError("unexpected_screen", "画面が一致しません")
         return png
 
-    def transition(self, edge, evidence, i, timeout=3):
-        self.require(edge["from"])
-        if edge.get("action") == "open-picker":
-            self.device.picker()
-        else:
-            self.device.press(edge["keys"], edge.get("hold_ms", 120))
+    def transition(self, edge, evidence, i, timeout=3, target=None):
+        def send():
+            if edge.get("action") == "open-picker":
+                self.device.picker()
+            else:
+                self.device.press(edge["keys"], edge.get("hold_ms", 120))
+
+        def verify():
+            png = self.wait_for_destination(edge, timeout)
+            if target is not None and self.device.read(studio.ACTIVE).decode().strip() != target:
+                raise studio.StudioError("theme_mismatch", "選択されたテーマ名が一致しません")
+            (evidence / f"step-{i:02}.png").write_bytes(png)
+
+        self.operations.automatic(send, recognise_source=lambda: self.require(edge["from"]),
+                                  verify_destination=verify)
+
+    def wait_for_destination(self, edge, timeout):
         deadline = time.monotonic() + timeout
         while True:
             try:
-                actual, png = self.capture()
+                actual, _ = self.capture()
             except (studio.subprocess.TimeoutExpired, studio.subprocess.CalledProcessError):
                 # 再試行は画面取得だけに限定する。
                 if time.monotonic() >= deadline:
@@ -75,9 +87,7 @@ class Flow:
                 time.sleep(0.1)
                 continue
             if actual == edge["to"]:
-                self.require(actual)
-                (evidence / f"step-{i:02}.png").write_bytes(png)
-                return
+                return self.require(actual)
             # 次画面の描画待ち中だけ既知の遷移元を許す。未知画面では操作を再送しない。
             if actual != edge["from"] or time.monotonic() >= deadline:
                 raise studio.StudioError("transition_unconfirmed", "画面遷移を確認できません")
@@ -102,7 +112,7 @@ class Flow:
         }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     def sequence(self, start, edges, evidence, target=None):
-        if not edges or len(edges) > 30:
+        if start not in self.states or not edges or len(edges) > 30:
             raise ValueError("不正な遷移数です")
         current = start
         for i, edge in enumerate(edges):
@@ -122,10 +132,8 @@ class Flow:
             self.require(start)
             self.record(evidence, "before")
             for i, edge in enumerate(edges, 1):
-                self.transition(edge, evidence, i)
+                self.transition(edge, evidence, i, target=target if i == len(edges) else None)
                 completed = i
-            if target is not None and self.device.read(studio.ACTIVE).decode().strip() != target:
-                raise studio.StudioError("theme_mismatch", "選択されたテーマ名が一致しません")
             self.require(current)
             self.record(evidence, "after")
         except (OSError, ValueError, RuntimeError, studio.subprocess.SubprocessError, KeyboardInterrupt) as error:
@@ -229,15 +237,16 @@ def main():
         parser.error("入力操作には --serial と --operate が必要です")
     device = studio.Studio(args.adb, args.serial)
     with studio.device_session(device.serial):
-        dispatch(args, device)
+        dispatch(args, device, studio.Operations(device, studio.SafetyState.for_device(device.serial),
+                                                 authorised=args.operate and bool(args.serial)))
 
 
-def dispatch(args, device):
+def dispatch(args, device, operations):
     device.identify()
     if args.command == "capture-series":
         burst(device, args.out, args.count, args.interval)
     else:
-        flow = Flow(device, json.loads(args.profile.read_text(encoding="utf-8")))
+        flow = Flow(device, json.loads(args.profile.read_text(encoding="utf-8")), operations)
         if args.command == "press":
             flow.sequence(args.from_state, [{"from": args.from_state, "to": args.to_state,
                                             "keys": args.keys, "hold_ms": args.hold_ms}], args.out)

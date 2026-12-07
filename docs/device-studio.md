@@ -11,13 +11,15 @@ python tools/device-studio.py themes
 python tools/device-studio.py screenshot local-screen.png
 python tools/device-studio.py evidence local-evidence
 python tools/device-studio.py backup local-backup
-python tools/device-studio.py --serial <ADB-ID> --operate theme-picker
+python tools/device-studio.py --serial <ADB-ID> --operate theme-picker --screen-sha256 <確認した画面のSHA>
 python tools/device-studio.py screenshot picker.png
-python tools/device-studio.py --serial <ADB-ID> --operate key down
-python tools/device-studio.py --serial <ADB-ID> --operate key a
+python tools/device-studio.py --serial <ADB-ID> --operate key down --screen-sha256 <確認した画面のSHA>
+python tools/device-studio.py --serial <ADB-ID> --operate key a --screen-sha256 <再取得して確認した画面のSHA>
 python tools/device-studio.py theme-verify <選択したテーマ名>
 python tools/device-studio.py --serial <ADB-ID> --operate restore-boot local-backup --expect <起動BMPの現行SHA> <充電BMPの現行SHA>
 ```
+
+実機操作は [操作許可と中断からの復旧](studio-safety.md) に記載した MONO の保全・独立復元確認と操作許可を前提とします。
 
 - 物理ADB端末を一意に選択し、端末上のボード名を確認します。認証情報や任意の設定ファイルを収集しません。読み取り設定はハードコードした許可リストに限ります。
 - PNGは標準 `fbgrab` で一時領域に収集し、PC側で640×480とヘッダーを確認します。証跡にはシリアルを含めません。PNGはローカル保管です。

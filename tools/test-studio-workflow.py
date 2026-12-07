@@ -31,6 +31,9 @@ class Device:
         self.inputs = []
         self.path = "MONO"
 
+    def identify(self):
+        return "mock"
+
     def screenshot(self):
         if self.disconnect and self.inputs:
             raise subprocess.TimeoutExpired("mock adb", 1)
@@ -64,12 +67,17 @@ def profile(device):
     ]}}}
 
 
+def workflow(device, plan):
+    operations = flow.studio.Operations(device, flow.studio.SafetyState(), authorised=True, simulated=True)
+    return flow.Flow(device, plan, operations)
+
+
 class WorkflowTest(unittest.TestCase):
     def test_switch_and_evidence(self):
         device = Device()
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "result"
-            flow.Flow(device, profile(device)).select("RETRO", out)
+            workflow(device, profile(device)).select("RETRO", out)
             self.assertEqual(device.inputs, [(["down"], 120), (["a", "x"], 600)])
             self.assertTrue((out / "after.json").exists())
             self.assertEqual(len(list(out.glob("*.png"))), 4)
@@ -80,7 +88,7 @@ class WorkflowTest(unittest.TestCase):
         plan["themes"]["RETRO"]["steps"][0] = {"from": "home", "to": "picker", "action": "open-picker"}
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "result"
-            flow.Flow(device, plan).select("RETRO", out)
+            workflow(device, plan).select("RETRO", out)
             self.assertEqual(device.inputs[0], ("standard-picker", 0))
             result = flow.metrics(out / "before.png", (0, 0, 40, 40), (21, 21, 21))
             self.assertEqual(result["rightmost_matching_x"], 39)
@@ -90,7 +98,7 @@ class WorkflowTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d:
                 out = Path(d) / "result"
                 with self.assertRaises((RuntimeError, subprocess.TimeoutExpired)):
-                    flow.Flow(device, profile(device)).select("RETRO", out)
+                    workflow(device, profile(device)).select("RETRO", out)
                 self.assertEqual(len(device.inputs), 1)
                 self.assertTrue((out / "stopped.json").exists())
 
@@ -99,7 +107,7 @@ class WorkflowTest(unittest.TestCase):
             device = Device()
             device.state = "other"
             with self.assertRaises(RuntimeError):
-                flow.Flow(device, profile(device)).select("RETRO", Path(d) / "result")
+                workflow(device, profile(device)).select("RETRO", Path(d) / "result")
             self.assertEqual(device.inputs, [])
 
     def test_absent_transition_times_out_without_retry(self):
@@ -107,7 +115,7 @@ class WorkflowTest(unittest.TestCase):
             device = Device("home")
             plan = profile(device)
             with self.assertRaises(RuntimeError):
-                flow.Flow(device, plan).transition(plan["themes"]["RETRO"]["steps"][0], Path(d), 1, timeout=0)
+                workflow(device, plan).transition(plan["themes"]["RETRO"]["steps"][0], Path(d), 1, timeout=0)
             self.assertEqual(len(device.inputs), 1)
 
     def test_ambiguous_signature_and_invalid_hold(self):
@@ -115,7 +123,7 @@ class WorkflowTest(unittest.TestCase):
         plan = profile(device)
         plan["states"]["picker"]["hashes"] = plan["states"]["home"]["hashes"]
         with self.assertRaises(ValueError):
-            flow.Flow(device, plan)
+            workflow(device, plan)
         for keys, hold in ((["a", "a"], 120), (["a"], 4000), (["power"], 100)):
             with self.assertRaises(ValueError):
                 device.validate_press(keys, hold)

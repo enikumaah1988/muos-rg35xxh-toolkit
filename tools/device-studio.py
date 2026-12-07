@@ -2,7 +2,6 @@
 import argparse
 from contextlib import contextmanager
 import base64
-import hashlib
 import json
 import re
 import shlex
@@ -11,6 +10,9 @@ import subprocess
 import tempfile
 import sys
 from pathlib import Path
+from uuid import uuid4
+
+from studio_safety import Operations, SafetyState, StudioError, digest
 
 ACTIVE = "/opt/muos/config/theme/active"
 BOOT = ("/mnt/boot/bootlogo.bmp", "/mnt/boot/bat/battery_charge.bmp")
@@ -27,16 +29,6 @@ SETTINGS = {
 }
 KEYS = ("up", "down", "left", "right", "a", "b", "x", "y", "menu")
 MARK = "__DEVICE_STUDIO_OK__"
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-class StudioError(RuntimeError):
-    def __init__(self, code, message):
-        super().__init__(message)
-        self.code = code
 
 
 @contextmanager
@@ -78,6 +70,35 @@ def cli(entry):
         code = "interrupted" if isinstance(error, KeyboardInterrupt) else error_code(error)
         print(json.dumps({"ok": False, "code": code}, ensure_ascii=False), file=sys.stderr)
         raise SystemExit(130 if code == "interrupted" else 1) from None
+
+
+def load_baseline(source):
+    records = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+    if not isinstance(records, dict) or set(records) != {ACTIVE, *BOOT}:
+        raise ValueError("保全台帳の対象が不正です")
+    originals = {path: (source / Path(path).name).read_bytes() for path in records}
+    if any(digest(value) != records[path] for path, value in originals.items()):
+        raise ValueError("保全データと台帳のSHA-256が一致しません")
+    if originals[ACTIVE].strip() != b"MONO":
+        raise ValueError("MONO の保全データが必要です")
+    for path in BOOT:
+        validate_bmp(originals[path])
+    return records, originals
+
+
+def validate_bmp(data):
+    if len(data) < 54 or data[:2] != b"BM":
+        raise ValueError("BMP ヘッダーが不正です")
+    size, reserved, offset = struct.unpack_from("<III", data, 2)
+    dib, width, height, planes, depth, compression, pixels = struct.unpack_from("<IiiHHII", data, 14)
+    payload = ((width * depth + 31) // 32) * 4 * abs(height)
+    if (size != len(data) or reserved != 0 or dib not in (40, 108, 124) or offset < 14 + dib
+            or width != 640 or abs(height) != 480 or planes != 1 or depth not in (24, 32)
+            or compression != 0 or pixels not in (0, payload) or offset + payload != size):
+        raise ValueError("非圧縮 640×480 BMP の形式または画素データが不正です")
+
+
+BOOT_MOUNT = """awk '$1=="/dev/mmcblk0p2" && $2=="/mnt/boot" && $3=="vfat" {ok=1} END {exit !ok}' /proc/mounts"""
 
 
 class Studio:
@@ -180,40 +201,110 @@ class Studio:
             records[path] = digest(data)
         (out / "manifest.json").write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
 
-    def restore_boot(self, source, expected):
-        records = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
-        if set(records) != {ACTIVE, *BOOT} or len(expected) != 2 or any(not re.fullmatch("[0-9a-f]{64}", value) for value in expected):
-            raise ValueError("台帳または復元前SHA-256が不正です")
-        active = self.read(ACTIVE)
-        if digest(active) != records[ACTIVE]:
-            raise RuntimeError("保全時のテーマに標準UIで戻してください")
-        originals = {path: (source / Path(path).name).read_bytes() for path in BOOT}
-        for i, path in enumerate(BOOT):
-            if digest(originals[path]) != records[path] or digest(self.read(path)) != expected[i]:
-                raise RuntimeError("復元元または現行BMPのSHA-256が一致しません")
-            if len(originals[path]) < 54 or originals[path][:2] != b"BM" or struct.unpack_from("<ii", originals[path], 18) != (640, 480):
-                raise RuntimeError("復元元のBMP形式が対象と一致しません")
-        stage = self.shell("mktemp -d /tmp/device-studio-restore-XXXXXX").decode().strip()
-        if not re.fullmatch(r"/tmp/device-studio-restore-[A-Za-z0-9]+", stage):
-            raise RuntimeError("端末の一時パスが不正です")
-        for i, path in enumerate(BOOT):
+    def baseline(self):
+        return {path: digest(self.read(path)) for path in (ACTIVE, *BOOT)}
+
+    def observe_recovery(self, pending):
+        observed = {"screen": digest(self.screenshot()), "active": digest(self.read(ACTIVE))}
+        if pending["risk"] != "boot_write":
+            return observed
+        details = pending["details"]
+        stage = self.restore_stage(details["transaction"])
+        self.shell(BOOT_MOUNT)
+        current = {path: digest(self.read(path)) for path in BOOT}
+        observed["boot"] = {
+            path: {"sha256": sha, "state": (
+                "target" if sha == details["files"][path]["target"]
+                else "previous" if sha == details["files"][path]["previous"]
+                else "unexpected")}
+            for path, sha in current.items()
+        }
+        observed["active_matches"] = observed["active"] == details["active"]
+        observed["partial"] = {entry["state"] for entry in observed["boot"].values()} == {"target", "previous"}
+        observed["artifacts"] = [path for path in (stage, *(p + ".device-studio-tmp" for p in BOOT))
+                                 if self.remote_exists(path)]
+        return observed
+
+    def remote_exists(self, path):
+        response = self.shell(f'if test -e {path} || test -L {path}; then printf yes; else printf no; fi')
+        if response not in (b"yes", b"no"):
+            raise StudioError("restore_probe", "一時ファイルの有無を確認できません")
+        return response == b"yes"
+
+    @staticmethod
+    def restore_stage(transaction):
+        if not re.fullmatch(r"[0-9a-f]{32}", transaction):
+            raise ValueError("復元ジャーナルの識別子が不正です")
+        return "/tmp/device-studio-restore-" + transaction
+
+    def verify_mono_baseline(self):
+        self.shell(BOOT_MOUNT)
+        return self.baseline()
+
+    def restore_boot(self, source, expected, operations):
+        if len(expected) != 2 or any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in expected):
+            raise ValueError("復元前SHA-256が不正です")
+        records, originals = load_baseline(source)
+        data = operations.ready(boot_baseline=records)
+        self.shell(BOOT_MOUNT)
+        current = self.baseline()
+        if current[ACTIVE] != records[ACTIVE] or any(current[p] != sha for p, sha in zip(BOOT, expected)):
+            raise StudioError("baseline_mismatch", "現在のテーマまたは BMP が確認時と一致しません")
+        if any(self.remote_exists(p + ".device-studio-tmp") for p in BOOT):
+            raise StudioError("restore_artifacts", "既存の復元一時ファイルがあります")
+        if current == records:
+            return
+        transaction = uuid4().hex
+        stage = self.restore_stage(transaction)
+        details = {"transaction": transaction, "active": records[ACTIVE], "files": {
+            path: {"previous": current[path], "target": records[path], "phase": "planned"}
+            for path in BOOT
+        }}
+        with tempfile.TemporaryDirectory() as directory:
+            # 検証したバイト列を送信し、元ファイルの差し替えを反映しない。
+            local = Path(directory)
+            for i, path in enumerate(BOOT):
+                (local / f"{i}.bmp").write_bytes(originals[path])
+            with operations.operation("boot_write", data=data, details=details) as checkpoint:
+                self.apply_restore(stage, local, details["files"], records[ACTIVE], checkpoint)
+
+    def apply_restore(self, stage, local, files, active, checkpoint):
+        self.shell(f"umask 077 && mkdir {stage}")
+        for i, (path, entry) in enumerate(files.items()):
+            if entry["previous"] == entry["target"]:
+                entry["phase"] = "verified"
+                checkpoint()
+                continue
             staged = f"{stage}/{i}.bmp"
-            self.run("-s", self.serial, "push", str(source / Path(path).name), staged)
-            if digest(self.read(staged)) != records[path]:
-                raise RuntimeError("転送データに差分があります")
-        for i, path in enumerate(BOOT):
-            staged = f"{stage}/{i}.bmp"
-            check = f'[ "$(sha256sum {ACTIVE} | cut -d " " -f1)" = {records[ACTIVE]} ] && '
-            check += f'[ "$(sha256sum {path} | cut -d " " -f1)" = {expected[i]} ] && '
-            check += '''awk '$1=="/dev/mmcblk0p2" && $2=="/mnt/boot" && $3=="vfat" {ok=1} END {exit !ok}' /proc/mounts && '''
+            entry["phase"] = "staging"
+            checkpoint()
+            self.run("-s", self.serial, "push", str(local / f"{i}.bmp"), staged)
+            if digest(self.read(staged)) != entry["target"]:
+                raise StudioError("restore_transfer", "転送データに差分があります")
+            entry["phase"] = "staged"
+            checkpoint()
+        for i, (path, entry) in enumerate(files.items()):
+            if entry["phase"] == "verified":
+                continue
             temporary = f"{path}.device-studio-tmp"
-            self.shell(check + f"test ! -e {temporary} && test ! -L {temporary} && "
+            staged = f"{stage}/{i}.bmp"
+            check = (f'{BOOT_MOUNT} && [ "$(sha256sum {ACTIVE} | cut -d " " -f1)" = {active} ] && '
+                     f'[ "$(sha256sum {path} | cut -d " " -f1)" = {entry["previous"]} ]')
+            entry["phase"] = "replacing"
+            checkpoint()
+            self.shell(check + f" && test ! -e {temporary} && test ! -L {temporary} && "
                        f"cp {staged} {temporary} && "
-                       f'[ "$(sha256sum {temporary} | cut -d " " -f1)" = {records[path]} ] && '
+                       f'[ "$(sha256sum {temporary} | cut -d " " -f1)" = {entry["target"]} ] && '
                        f"mv -f {temporary} {path} && sync")
-        if any(digest(self.read(path)) != records[path] for path in BOOT):
-            raise RuntimeError("復元後の照合に失敗しました")
+            if digest(self.read(path)) != entry["target"]:
+                raise StudioError("restore_verify", "復元後の照合に失敗しました")
+            entry["phase"] = "verified"
+            checkpoint()
+        if self.baseline() != {ACTIVE: active, **{p: f["target"] for p, f in files.items()}}:
+            raise StudioError("restore_verify", "復元後の全体照合に失敗しました")
         self.shell(f"rm -f {stage}/0.bmp {stage}/1.bmp && rmdir {stage}")
+        if self.remote_exists(stage) or any(self.remote_exists(p + ".device-studio-tmp") for p in BOOT):
+            raise StudioError("restore_artifacts", "復元の一時ファイルが残っています")
 
 
 def main():
@@ -224,24 +315,33 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("identify", "settings", "themes", "theme-picker"):
         sub.add_parser(name)
+    sub.choices["theme-picker"].add_argument("--screen-sha256", required=True)
+    p = sub.add_parser("verify-mono")
+    p.add_argument("backup", type=Path)
+    p.add_argument("--recovery-record", type=Path, required=True)
+    p.add_argument("--confirm-independent-recovery", action="store_true", required=True)
+    sub.add_parser("inspect-recovery")
+    sub.add_parser("approve-recovery").add_argument("confirmation")
     p = sub.add_parser("theme-verify")
     p.add_argument("name")
     p = sub.add_parser("key")
     p.add_argument("key", choices=KEYS)
+    p.add_argument("--screen-sha256", required=True)
     for name in ("screenshot", "backup", "evidence", "restore-boot"):
         p = sub.add_parser(name)
         p.add_argument("path", type=Path)
         if name == "restore-boot":
             p.add_argument("--expect", nargs=2, required=True, metavar="SHA256")
     args = parser.parse_args()
-    if args.command in ("key", "theme-picker", "restore-boot") and not (args.operate and args.serial):
+    if args.command in ("key", "theme-picker", "restore-boot", "verify-mono", "approve-recovery") and not (args.operate and args.serial):
         parser.error("操作には --serial と --operate が必要です")
     device = Studio(args.adb, args.serial)
     with device_session(device.serial):
-        dispatch(args, device)
+        dispatch(args, device, Operations(device, SafetyState.for_device(device.serial),
+                                          authorised=args.operate and bool(args.serial)))
 
 
-def dispatch(args, device):
+def dispatch(args, device, operations):
     board = device.identify()
     if args.command == "identify":
         print(board)
@@ -254,9 +354,9 @@ def dispatch(args, device):
             raise RuntimeError("指定テーマへ切り替わっていません")
         print(args.name)
     elif args.command == "theme-picker":
-        device.picker()
+        operations.manual(device.picker, args.screen_sha256)
     elif args.command == "key":
-        device.key(args.key)
+        operations.manual(lambda: device.key(args.key), args.screen_sha256)
     elif args.command == "screenshot":
         png = device.screenshot()
         with args.path.open("xb") as f:
@@ -264,7 +364,22 @@ def dispatch(args, device):
     elif args.command == "backup":
         device.snapshot(args.path)
     elif args.command == "restore-boot":
-        device.restore_boot(args.path, args.expect)
+        device.restore_boot(args.path, args.expect, operations)
+    elif args.command == "verify-mono":
+        records, _ = load_baseline(args.backup)
+        report = args.recovery_record.read_bytes()
+        verification = json.loads(report)
+        if (not isinstance(verification, dict) or verification.get("restored_sha256") != records
+                or verification.get("boot_checked") is not True
+                or verification.get("theme_checked") is not True
+                or verification.get("charging_checked") is not True
+                or not isinstance(verification.get("method"), str) or not verification["method"].strip()):
+            raise ValueError("独立復元記録のハッシュ、確認項目、または手順が不正です")
+        operations.record_mono(records, digest(report), device.verify_mono_baseline)
+    elif args.command == "inspect-recovery":
+        print(json.dumps(operations.inspect(device.observe_recovery), ensure_ascii=False))
+    elif args.command == "approve-recovery":
+        operations.acknowledge(args.confirmation, device.observe_recovery)
     elif args.command == "evidence":
         png = device.screenshot()
         theme = device.read(ACTIVE).decode().strip()

@@ -1,11 +1,14 @@
 import base64
 import importlib.util
 import json
+from io import BytesIO
 from pathlib import Path
 from subprocess import CompletedProcess
 import struct
 import tempfile
 import unittest
+
+from PIL import Image
 
 
 def load(file):
@@ -44,6 +47,10 @@ class MockAdb:
                 output = b""
             output += b"\r\n__DEVICE_STUDIO_OK__\r\n"
         return CompletedProcess(argv, 0, output, b"")
+
+
+def mock_operations(device):
+    return studio.Operations(device, studio.SafetyState(), authorised=True, simulated=True)
 
 
 class StudioTest(unittest.TestCase):
@@ -122,31 +129,31 @@ class StudioTest(unittest.TestCase):
             self.assertTrue(all(h == studio.digest(b"baseline") for h in m.values()))
             with self.assertRaises(FileExistsError):
                 device.snapshot(out)
-            with self.assertRaises(RuntimeError):
-                device.restore_boot(out, ["0" * 64, "0" * 64])
+            with self.assertRaises(ValueError):
+                device.restore_boot(out, ["0" * 64, "0" * 64], mock_operations(device))
 
     def test_restore_writes_fixed_bmp_paths_and_checks_output(self):
         device = studio.Studio(runner=MockAdb())
-        bmp = bytearray(54)
-        bmp[:2] = b"BM"
-        struct.pack_into("<ii", bmp, 18, 640, 480)
-        baseline = bytes(bmp)
+        bmp = BytesIO()
+        Image.new("RGB", (640, 480)).save(bmp, format="BMP")
+        baseline = bmp.getvalue()
         old = baseline + b"old"
         state = {studio.ACTIVE: b"MONO", **dict.fromkeys(studio.BOOT, old)}
         operation_commands = []
-        stage = "/tmp/device-studio-restore-123"
         device.read = state.__getitem__
         def transfer(*args):
             self.assertEqual(args[:3], ("-s", "unit", "push"))
             state[args[-1]] = Path(args[-2]).read_bytes()
         def execute(command):
             operation_commands.append(command)
-            if command.startswith("mktemp"):
-                return stage.encode()
+            if command.startswith("if test"):
+                return b"no"
             for i, path in enumerate(studio.BOOT):
                 if f"mv -f {path}.device-studio-tmp {path}" in command:
-                    state[path] = state[f"{stage}/{i}.bmp"]
+                    staged = next(name for name in state if name.endswith(f"/{i}.bmp"))
+                    state[path] = state[staged]
             return b""
+        device.identify = lambda: "rg35xx-h"
         device.run, device.shell = transfer, execute
         with tempfile.TemporaryDirectory() as d:
             source = Path(d)
@@ -154,7 +161,8 @@ class StudioTest(unittest.TestCase):
                 (source / Path(path).name).write_bytes(baseline)
             records = {studio.ACTIVE: studio.digest(b"MONO"), **dict.fromkeys(studio.BOOT, studio.digest(baseline))}
             (source / "manifest.json").write_text(json.dumps(records))
-            device.restore_boot(source, [studio.digest(old)] * 2)
+            (source / "active").write_bytes(b"MONO")
+            device.restore_boot(source, [studio.digest(old)] * 2, mock_operations(device))
             self.assertEqual([state[key] for key in studio.BOOT], [baseline] * 2)
             self.assertEqual(sum("mv -f" in command for command in operation_commands), 2)
             self.assertEqual(state[studio.ACTIVE], b"MONO")

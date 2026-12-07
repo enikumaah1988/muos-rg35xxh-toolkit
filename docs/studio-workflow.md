@@ -2,6 +2,8 @@
 
 対象はRG35XX H／Andromeda 2606.0。PC側はPythonとPillowを使用する。標準のテーマ選択画面と `muinput` を操作し、テーマ選択ファイルを読み取って結果を検証する。直接設定を書き換える経路を追加していない。
 
+実機操作の前提と中断時の手順は [操作許可と中断からの復旧](studio-safety.md) を参照。
+
 ## プロファイルと操作
 
 - 実機再接続後、最初に読み取り専用の `device-studio.py identify`、`themes`、`settings`、`backup` を実行する。現在のMONOを復元基準として記録する。

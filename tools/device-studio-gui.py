@@ -5,27 +5,28 @@ from pathlib import Path
 import sys
 
 from PIL import Image, ImageChops
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout,
-    QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QLabel, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from studio_mock import MockDevice
+from studio_safety import Operations, SafetyState, digest
 
 
 class StudioWindow(QWidget):
     def __init__(self, device):
         super().__init__()
         self.device = device
+        self.operations = Operations(device, SafetyState(), authorised=True, simulated=True)
         self.backup = None
         self.reference = None
         self.frames = []
         self.timer = QTimer(self, interval=500)
         self.timer.timeout.connect(self.capture_frame)
         self.setWindowTitle("muOS Device Studio")
-        self.setMinimumSize(1024, 740)
         self.setStyleSheet("""
             QWidget { background: #111b26; color: #e8f0f8; font-size: 14px; }
             QGroupBox { border: 1px solid #354759; border-radius: 8px;
@@ -37,7 +38,14 @@ class StudioWindow(QWidget):
             QPushButton:disabled { color: #778796; }
             QPlainTextEdit { background: #0e1721; border: 1px solid #354759; }
         """)
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        outer.addWidget(self.scroll)
+        content = QWidget()
+        self.scroll.setWidget(content)
+        root = QVBoxLayout(content)
         root.setContentsMargins(22, 16, 22, 16)
         title = QLabel("muOS Device Studio")
         title.setStyleSheet("font-size: 26px; font-weight: 700;")
@@ -56,6 +64,7 @@ class StudioWindow(QWidget):
         left.addWidget(screen, 1)
         self.canvas = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
         self.canvas.setMinimumSize(320, 240)
+        self.canvas.installEventFilter(self)
         self.canvas.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         screen_layout.addWidget(self.canvas, 1)
         capture, capture_layout = self.group("キャプチャ")
@@ -84,7 +93,8 @@ class StudioWindow(QWidget):
         )
         for key, label, binding, y, x in bindings:
             send = lambda key=key: self.tap(key)
-            button = self.button(label, send)
+            button = self.button(label, lambda _checked=False, send=send: send())
+            button.setObjectName(f"controller_{key}")
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             grid.addWidget(button, y, x)
             shortcut = QShortcut(QKeySequence(binding), self)
@@ -115,9 +125,30 @@ class StudioWindow(QWidget):
         log, log_layout = self.group("操作ログ")
         right.addWidget(log, 1)
         self.log = QPlainTextEdit(readOnly=True)
+        self.log.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        self.log.setMinimumHeight(75)
         self.log.document().setMaximumBlockCount(100)
         log_layout.addWidget(self.log)
         self.note("モックセッション開始")
+
+    def fit_to_work_area(self, available=None):
+        available = self.screen().availableGeometry() if available is None else available
+        margins = self.windowHandle().frameMargins()
+        self.resize(min(self.width(), max(1, available.width() - margins.left() - margins.right())),
+                    min(self.height(), max(1, available.height() - margins.top() - margins.bottom())))
+        frame = self.frameGeometry()
+        self.move(max(available.left(), min(frame.left(), available.right() - frame.width() + 1)),
+                  max(available.top(), min(frame.top(), available.bottom() - frame.height() + 1)))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self.fit_to_work_area)
+
+    def eventFilter(self, watched, event):
+        if watched is self.canvas and event.type() == QEvent.Type.Resize:
+            self.show_frame()
+        return super().eventFilter(watched, event)
+
 
     def group(self, title):
         box = QGroupBox(title)
@@ -137,19 +168,31 @@ class StudioWindow(QWidget):
         self.canvas.setPixmap(pixmap.scaled(self.canvas.size(), Qt.AspectRatioMode.KeepAspectRatio,
                                             Qt.TransformationMode.SmoothTransformation))
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
+    def manual(self, action):
+        try:
+            self.operations.manual(action, digest(self.device.screenshot()))
+        except (OSError, RuntimeError, ValueError):
+            self.note("モック操作を停止しました。状態を確認してください")
+            return False
         self.show_frame()
+        return True
 
     def tap(self, key):
-        self.device.tap(key)
-        self.show_frame()
-        self.note(f"入力: {key}")
+        if self.manual(lambda: self.device.tap(key)):
+            self.note(f"入力: {key}")
 
     def select_theme(self, theme):
-        self.device.select_theme(theme)
-        self.show_frame()
-        self.note(f"テーマを照合: {self.device.theme}")
+        if self.manual(lambda: self.device.select_theme(theme)):
+            self.note(f"テーマを照合: {self.device.theme}")
+        else:
+            self.sync_theme()
+
+    def sync_theme(self):
+        blocked = self.theme.blockSignals(True)
+        try:
+            self.theme.setCurrentText(self.device.theme)
+        finally:
+            self.theme.blockSignals(blocked)
 
     def save_png(self):
         name, _ = QFileDialog.getSaveFileName(self, "モック画面を保存", "mock-screen.png", "PNG (*.png)")
@@ -185,7 +228,8 @@ class StudioWindow(QWidget):
             return
         with Image.open(BytesIO(self.reference)) as reference, Image.open(BytesIO(self.device.screenshot())) as current:
             diff = ImageChops.difference(reference, current)
-            changed = sum(pixel != (0, 0, 0) for pixel in diff.getdata())
+            pixels = diff.get_flattened_data() if hasattr(diff, "get_flattened_data") else diff.getdata()
+            changed = sum(pixel != (0, 0, 0) for pixel in pixels)
             rgb = current.getpixel((0, 100))
         self.result.setText(f"差分 {changed:,} / 307,200 px ｜ (0, 100) の RGB {rgb}")
 
@@ -195,22 +239,34 @@ class StudioWindow(QWidget):
         self.note("モック状態をメモリに保存")
 
     def restore(self):
-        self.device.restore(self.backup)
-        self.theme.setCurrentText(self.device.theme)
-        self.show_frame()
-        self.note("モック状態を復元")
+        if self.manual(lambda: self.device.restore(self.backup)):
+            self.sync_theme()
+            self.note("モック状態を復元")
 
     def scenario(self):
         original = self.device.snapshot()
         before = self.device.screenshot()
+        expected = MockDevice()
+        expected.restore(original)
+        expected.tap("down")
+        after = expected.screenshot()
+
+        def require_screen(png):
+            if self.device.screenshot() != png or self.device.screenshot() != png:
+                raise ValueError("シナリオの画面が一致しません")
+
+        def step(action, source, destination):
+            self.operations.automatic(action, recognise_source=lambda: require_screen(source),
+                                      verify_destination=lambda: require_screen(destination))
+
         try:
-            self.device.tap("down")
-            changed = self.device.screenshot() != before
-        finally:
-            self.device.restore(original)
-            self.show_frame()
-        passed = changed and self.device.screenshot() == before
-        self.note("シナリオ成功" if passed else "シナリオ失敗")
+            step(lambda: self.device.tap("down"), before, after)
+            step(lambda: self.device.restore(original), after, before)
+        except (OSError, RuntimeError, ValueError):
+            self.note("シナリオ失敗")
+        else:
+            self.note("シナリオ成功")
+        self.show_frame()
 
 
 def main():
@@ -221,6 +277,7 @@ def main():
     window = StudioWindow(MockDevice())
     window.resize(1120, 780)
     window.show()
+    window.windowHandle().screenChanged.connect(lambda _screen: window.fit_to_work_area())
     if args.preview:
         app.processEvents()
         window.show_frame()
