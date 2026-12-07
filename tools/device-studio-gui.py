@@ -198,10 +198,19 @@ class StudioWindow(QWidget):
         evidence = self.button("画面と操作証跡を保存", self.save_evidence)
         log_layout.addWidget(evidence)
         self.read_widgets.append(evidence)
+        self.device_info = None
         if device is None:
-            settings.hide()
+            self.theme.hide()
+            self.rollback.hide()
             recovery.hide()
-            self.series.hide()
+            self.device_info = QPlainTextEdit(readOnly=True)
+            self.device_info.setMaximumHeight(130)
+            self.device_info.setPlaceholderText("テーマ・設定は未取得")
+            settings_layout.addWidget(self.device_info)
+            for caption, kind in (("テーマ一覧を読む", ReadKind.THEMES), ("設定を読む", ReadKind.SETTINGS)):
+                button = self.button(caption, lambda _checked=False, kind=kind: self.submit(Read(kind), self.show_device_info))
+                settings_layout.addWidget(button)
+                self.read_widgets.append(button)
         self.update_controls()
         if device is not None:
             self.toggle_connection()
@@ -299,6 +308,8 @@ class StudioWindow(QWidget):
             self.device_label.setText("実機モード ｜ 未接続")
         self.frame = self.reference = None
         self.frames = []
+        if self.device_info is not None:
+            self.device_info.clear()
         self.current_theme = self.previous_theme = None
         self.timer.stop()
         self.live.setChecked(False)
@@ -439,12 +450,26 @@ class StudioWindow(QWidget):
     def silent_frame(self, _result):
         pass
 
-    def start_series(self):
-        self.submit(CaptureSeries(), self.series_finished)
+    def show_device_info(self, result):
+        if result.operation == ReadKind.THEMES.value:
+            data = result.value
+            lines = [f"適用中: {data['active']}", "インストール済み", *data["themes"]]
+        else:
+            lines = [f"{name}: {value}" for name, value in result.value.items()]
+        self.device_info.setPlainText("\n".join(lines))
 
-    def series_finished(self, result):
+    def start_series(self):
+        if self.service.simulated:
+            self.submit(CaptureSeries(), self.series_finished)
+        else:
+            output = REPOSITORY / "local" / "device-data" / f"series-{uuid4().hex}"
+            self.submit(CaptureSeries(interval=1.1, output=output),
+                        lambda result: self.series_finished(result, output))
+
+    def series_finished(self, result, output=None):
         self.frames = result.value
-        self.result.setText(f"連続取得 {len(self.frames)}/5 枚（メモリ）")
+        location = "メモリ" if output is None else output.name
+        self.result.setText(f"連続取得 {len(self.frames)}/5 枚（{location}）")
 
     def set_reference(self):
         self.reference = self.frame

@@ -1,5 +1,6 @@
 """Phase 2 の通信・環境・PNG 契約を合成データで確認する。"""
 import base64
+import json
 from io import BytesIO
 from subprocess import CalledProcessError, CompletedProcess, TimeoutExpired
 import tempfile
@@ -12,7 +13,8 @@ from PIL import Image
 from studio_device import MARK, Studio, device_session
 from studio_environment import DISPLAY, LANGUAGE, read_environment
 from studio_io import Deadline
-from studio_safety import Operations, SafetyState, StudioError, digest, drawing_conditions, restoration_identity
+from studio_flow import image_hash
+from studio_safety import Operations, SafetyState, StudioError, digest, drawing_conditions, fingerprint, restoration_identity
 from studio_service import Input, Read, ReadKind, Recovery, RecoveryKind, Scenario, Stop, StudioService, Theme
 
 
@@ -217,6 +219,68 @@ class HardwareTest(unittest.TestCase):
                 reconnected = Studio(serial="unit", runner=runner, allow_keys=True)
                 reopened = StudioService(reconnected, Operations(reconnected, state, authorised=True))
                 self.assertEqual(reopened.execute(request).code, "state_unknown")
+                self.assertEqual(len(sent), 2)
+
+    def test_single_navigation_requires_profile_and_never_resends(self):
+        adb = Adb()
+        frames = []
+        sent = []
+        active = b"Fixture Theme\n"
+        env = {"board": "rg35xx-h", "os": "muos 2606.0 andromeda", "build": "db2a3bd0",
+               "language": "fixture", "display": {"font": "1"}}
+        images = []
+        for colour in ("red", "green", "blue"):
+            stream = BytesIO()
+            Image.new("RGB", (640, 480), colour).save(stream, format="PNG")
+            images.append(stream.getvalue())
+        region = (0, 0, 320, 240)
+        states = {name: {"hashes": [image_hash(frame, region)]}
+                  for name, frame in zip(("from", "to"), images)}
+        spec = {"profile_version": 1, "region": region, "states": states,
+                "calibration": {"method": "rgb-exact", "signatures_sha256": fingerprint([region, states])},
+                "applicability": {"resolution": [640, 480], "environment": env, "start_active_sha256": digest(active)}}
+
+        def runner(args, **options):
+            command = args[-1]
+            if "pidof muinput" in command:
+                sent.append(command)
+            elif "fbgrab" in command:
+                adb.payload = base64.b64encode(frames.pop(0))
+            elif "boot_id" in command:
+                adb.payload = b"12345678-1234-5678-abcd-123456789abc"
+            elif "base64" in command:
+                adb.payload = base64.b64encode(active)
+            else:
+                adb.payload = b"rg35xx-h"
+            return adb(args, **options)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = SafetyState(root / "ledger.json", serial="unit")
+            profile = root / "profile.json"
+            profile.write_text(json.dumps(spec), encoding="utf-8")
+            edge = {"from": "from", "to": "to", "keys": ["down"]}
+            with (patch.object(SafetyState, "for_device", return_value=state),
+                  patch("studio_service.private_output", side_effect=lambda path: path)):
+                device = Studio(serial="unit", runner=runner, allow_keys=True,
+                                environment_probe=lambda _: env)
+                service = StudioService(device, Operations(device, state, authorised=True))
+                self.assertEqual(service.execute(Scenario(profile=profile, evidence=root/"denied",
+                                 edge={**edge, "keys": ["a"]})).code, "invalid_data")
+                frames[:] = [images[2]]
+                self.assertEqual(service.execute(Scenario(profile=profile, evidence=root/"wrong-source",
+                                                         edge=edge)).code, "unexpected_screen")
+                self.assertEqual(sent, [])
+                frames[:] = [images[0]] * 2 + [images[1]] * 3
+                passed = service.execute(Scenario(profile=profile, evidence=root/"ok", edge=edge))
+                self.assertTrue(passed.ok, passed.code)
+                self.assertEqual(passed.confirmed_steps, 1)
+                self.assertTrue((root/"ok"/"step-01.png").is_file())
+                frames[:] = [images[0]] * 2 + [images[2]]
+                failed = service.execute(Scenario(profile=profile, evidence=root/"wrong-destination", edge=edge))
+                self.assertEqual(failed.code, "transition_unconfirmed")
+                self.assertEqual(service.execute(Scenario(profile=profile, evidence=root/"retry",
+                                                         edge=edge)).code, "state_unknown")
                 self.assertEqual(len(sent), 2)
 
     def test_rgb_rgba_and_read_only_capture_command(self):

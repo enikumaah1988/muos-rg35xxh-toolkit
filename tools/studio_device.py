@@ -206,6 +206,11 @@ class Studio:
     def environment(self):
         return (self.environment_probe or read_environment)(self)
 
+    def screen_environment(self):
+        if self.environment_probe is not None:
+            return self.environment_probe(self)
+        return read_environment(self, include_storage=False)
+
     def require_changes_allowed(self):
         if self.physical_backend:
             raise StudioError("phase_read_only", "Phase 2 の実機操作は読み取り専用です")

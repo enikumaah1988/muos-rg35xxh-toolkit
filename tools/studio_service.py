@@ -329,8 +329,10 @@ class StudioService:
                 and self.operations.authorised)
 
     def perform(self, request, result):
+        navigation = (isinstance(request, Scenario) and request.edge is not None
+                      and request.name is None and self.limited_keys_allowed())
         if isinstance(self.device, backend.Studio) and (
-            isinstance(request, (Theme, Scenario))
+            isinstance(request, Theme) or (isinstance(request, Scenario) and not navigation)
             or (isinstance(request, Input) and not self.limited_keys_allowed())
             or (isinstance(request, Recovery) and request.kind is not RecoveryKind.INSPECT)
         ):
@@ -346,7 +348,7 @@ class StudioService:
             self.manual(lambda: self.press(request.keys, request.hold_ms), request.screen_sha256, result,
                         limited_keys=limited_keys, check_frame=check_frame)
         elif isinstance(request, (Theme, Scenario)):
-            self.run_workflow(request, result)
+            self.run_workflow(request, result, navigation=navigation)
         elif isinstance(request, Backup):
             if self.simulated:
                 self.backup = self.device.snapshot()
@@ -433,7 +435,7 @@ class StudioService:
             result.frame = self.capture()
             result.value = self.device.theme
 
-    def run_workflow(self, request, result):
+    def run_workflow(self, request, result, *, navigation=False):
         if isinstance(request, Theme) and request.profile is None:
             if self.simulated:
                 action = lambda: self.device.select_theme(request.name)
@@ -455,7 +457,9 @@ class StudioService:
         self.flow = Flow(self.device, profile, self.operations)
         options = {"timeout": request.timeout, "cancelled": self.cancelled.is_set}
         try:
-            if isinstance(request, Theme):
+            if navigation:
+                self.flow.navigate(request.edge, output, **options)
+            elif isinstance(request, Theme):
                 self.flow.select(request.name, output, **options)
             elif request.edge is not None:
                 self.flow.sequence(request.edge["from"], [request.edge], output, **options)

@@ -77,7 +77,7 @@ def optional_condition(device, path, pattern):
     return value if re.fullmatch(pattern, value) else None
 
 
-def read_environment(device):
+def read_environment(device, *, include_storage=True):
     board = device.identify()
     try:
         release = release_fields(required_text(device, "/etc/os-release"))
@@ -90,11 +90,13 @@ def read_environment(device):
             raise ValueError("OS またはビルドの取得元が一致しません")
         if (version[1], version[2].casefold(), build) != ("2606.0", "andromeda", "db2a3bd0"):
             raise ValueError("対象ビルドを確認できません")
-        storage = boot_identity(device)
+        storage = boot_identity(device) if include_storage else None
     except ValueError as error:
         raise StudioError("environment_invalid", "OS・ビルド・ブート媒体を確認できません") from error
     result = {"board": board, "os": f"{release['ID'].casefold()} {version[1]} {version[2].casefold()}",
-              "build": build, "storage": storage}
+              "build": build}
+    if storage is not None:
+        result["storage"] = storage
     language = optional_condition(device, LANGUAGE, r"[^\r\n\x00-\x1f]+")
     display = {name: optional_condition(device, path, pattern)
                for name, (path, pattern) in DISPLAY.items()}

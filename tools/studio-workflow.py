@@ -14,7 +14,7 @@ def main():
     parser.add_argument("--adb", default="adb")
     parser.add_argument("--serial")
     parser.add_argument("--operate", action="store_true")
-    parser.add_argument("--timeout", type=float, default=3, help="1回の画面遷移の上限秒数")
+    parser.add_argument("--timeout", type=float, help="1回の画面遷移の上限秒数（press は暫定12秒）")
     sub = parser.add_subparsers(dest="command", required=True)
     signature = sub.add_parser("signature")
     signature.add_argument("png", type=Path)
@@ -65,10 +65,12 @@ def main():
         return
     if args.command != "capture-series" and not (args.operate and args.serial):
         parser.error("入力操作には --serial と --operate が必要です")
+    if args.timeout is None:
+        args.timeout = 12 if args.command == "press" else 3
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 120:
         parser.error("画面遷移の上限は0秒を超え120秒以下です")
     args.out = private_output(args.out)
-    device = studio.Studio(args.adb, args.serial)
+    device = studio.Studio(args.adb, args.serial, allow_keys=args.command == "press" and args.operate)
     operations = Operations(device, SafetyState.for_device(device.serial),
                             authorised=args.operate and bool(args.serial))
     report(StudioService(device, operations, audit=True).execute(to_request(args)))

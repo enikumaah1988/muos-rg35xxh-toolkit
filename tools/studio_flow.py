@@ -7,7 +7,7 @@ import re
 import time
 
 from studio_io import Deadline, decode_screen
-from studio_safety import environment_identity, fingerprint, sha256_value, restoration_identity
+from studio_safety import drawing_conditions, environment_identity, fingerprint, sha256_value, restoration_identity
 
 import studio_device as studio
 
@@ -77,6 +77,57 @@ class Flow:
             raise studio.StudioError("profile_mismatch", "画面プロファイルの適用条件が一致しません")
         if starting and studio.digest(self.device.read(studio.ACTIVE)) != applicability["start_active_sha256"]:
             raise studio.StudioError("profile_mismatch", "画面プロファイルの開始テーマが一致しません")
+
+    def check_navigation_profile(self):
+        applicability = self.spec.get("applicability")
+        if (type(self.spec.get("profile_version")) is not int or self.spec["profile_version"] != 1
+                or not isinstance(applicability, dict) or applicability.get("resolution") != [640, 480]
+                or not sha256_value(applicability.get("start_active_sha256"))
+                or self.spec.get("calibration") != {
+                    "method": "rgb-exact", "signatures_sha256": fingerprint([self.rect, self.states])
+                }):
+            raise studio.StudioError("profile_mismatch", "画面プロファイルの適用条件が一致しません")
+        expected = applicability.get("environment")
+        actual = self.device.screen_environment()
+        if (drawing_conditions(expected) != drawing_conditions(actual)
+                or any(not actual.get(key) or expected.get(key) != actual[key]
+                       for key in ("board", "os", "build"))):
+            raise studio.StudioError("profile_mismatch", "端末または描画条件が一致しません")
+
+    def navigate(self, edge, evidence, *, timeout, cancelled=None):
+        keys, hold_ms = edge["keys"], edge.get("hold_ms", 120)
+        studio.Studio.validate_press(keys, hold_ms)
+        active = self.starting_active()
+        before, after = self.active_pair(edge, active)
+        if (len(keys) != 1 or keys[0] not in ("up", "down", "left", "right")
+                or edge.get("action") is not None or before != active or after != active
+                or edge["from"] not in self.states or edge["to"] not in self.states
+                or edge["from"] == edge["to"]):
+            raise ValueError("短い実機操作は、異なる既知画面間の方向キー1回に限ります")
+        deadline = Deadline.start(timeout, cancelled)
+        evidence.mkdir()
+        self.evidence_directory = evidence
+
+        def recognise():
+            self.check_navigation_profile()
+            self.check_active(active)
+            self.require(edge["from"])
+
+        def verify():
+            frame = self.wait_for_destination(edge, deadline)
+            self.check_active(active)
+            return frame
+
+        with self.device.time_budget(deadline):
+            frame = self.operations.automatic(lambda: self.device.press(keys, hold_ms),
+                                              recognise_source=recognise, verify_destination=verify,
+                                              check=deadline.remaining, limited_keys=True)
+        self.confirmed_steps = 1
+        self.image_sha256.append(studio.digest(frame))
+        try:
+            (evidence / "step-01.png").write_bytes(frame)
+        except OSError:
+            self.evidence_failed = True
 
     def check_active(self, expected):
         if expected is not None and studio.digest(self.device.read(studio.ACTIVE)) != expected:

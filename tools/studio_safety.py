@@ -243,12 +243,12 @@ class Operations:
                 check()
             return frame
 
-    def automatic(self, action, *, recognise_source, verify_destination, check=None):
-        data = self.ready()
+    def automatic(self, action, *, recognise_source, verify_destination, check=None, limited_keys=False):
+        data = self.ready(limited_keys=limited_keys)
         recognise_source()
         if check is not None:
             check()
-        with self.operation("automatic", data=data):
+        with self.operation("limited_keys" if limited_keys else "automatic", data=data):
             if check is not None:
                 check()
             action()
