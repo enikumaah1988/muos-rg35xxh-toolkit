@@ -21,14 +21,14 @@ catalogue = load("catalogue-preview")
 
 
 class MockAdb:
-    def __init__(self, devices=b"unit\tdevice\r\nemulator-1\tdevice\r\n"):
+    def __init__(self, devices=b"unit\tdevice usb:1-1\r\nemulator-1\tdevice usb:1-2\r\n"):
         self.devices = devices
         self.commands = []
         self.payload = None
 
     def __call__(self, argv, **kwargs):
         self.commands.append(argv)
-        if argv[-1] == "devices":
+        if argv[-2:] == ["devices", "-l"]:
             output = self.devices
         else:
             command = argv[-1]
@@ -55,9 +55,33 @@ class StudioTest(unittest.TestCase):
         self.assertEqual(mock.commands[-1][1:4], ["-s", "unit", "shell"])
 
     def test_ambiguous_or_missing(self):
-        for rows in (b"", b"a\tdevice\nb\tdevice\n", b"unit\toffline\n", b"192.0.2.1:5555\tdevice\n"):
+        for rows in (b"", b"a\tdevice usb:1-1\nb\tdevice usb:1-2\n", b"unit\toffline\n", b"192.0.2.1:5555\tdevice\n", b"unit\tdevice transport_id:1\n"):
             with self.assertRaises(RuntimeError):
                 studio.Studio(runner=MockAdb(rows))
+
+    def test_session_releases_lock(self):
+        with studio.device_session("mock-test-unit"):
+            with self.assertRaisesRegex(studio.StudioError, "使用中"):
+                with studio.device_session("mock-test-unit"):
+                    self.fail("同じロックを取得しました")
+        with studio.device_session("mock-test-unit"):
+            pass
+
+    def test_uncertain_input_is_never_retried(self):
+        calls = []
+
+        def failing(command):
+            calls.append(command)
+            raise studio.subprocess.TimeoutExpired("mock", 1)
+
+        device = studio.Studio(runner=MockAdb())
+        device.shell = failing
+        with self.assertRaises(studio.StudioError) as error:
+            device.press(["a", "x"], 600)
+        self.assertEqual(error.exception.code, "input_uncertain")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("a 1\nx 1", calls[0])
+        self.assertIn("a 0\nx 0", calls[0])
 
     def test_board_mismatch(self):
         mock = MockAdb()
@@ -83,8 +107,8 @@ class StudioTest(unittest.TestCase):
         device.picker()
         self.assertIn("FRONTEND restart muxtheme", mock.commands[-1][-1])
         device.key("b")
-        self.assertIn('--send "b 1"', mock.commands[-1][-1])
-        self.assertIn('--send "b 0"', mock.commands[-1][-1])
+        self.assertIn("--send 'b 1'", mock.commands[-1][-1])
+        self.assertIn("release='b 0'", mock.commands[-1][-1])
         with self.assertRaises(ValueError):
             device.key("reboot")
 

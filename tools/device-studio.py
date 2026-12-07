@@ -1,5 +1,6 @@
 """USB直結で使うmuOS開発用CLI。既定の操作は読み取り専用。"""
 import argparse
+from contextlib import contextmanager
 import base64
 import hashlib
 import json
@@ -7,6 +8,8 @@ import re
 import shlex
 import struct
 import subprocess
+import tempfile
+import sys
 from pathlib import Path
 
 ACTIVE = "/opt/muos/config/theme/active"
@@ -30,14 +33,64 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+class StudioError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+@contextmanager
+def device_session(serial):
+    # OSがプロセス終了時にロックを解放する。ロックファイルは削除しない。
+    lock = Path(tempfile.gettempdir()) / ("muos-studio-" + digest(serial.encode()) + ".lock")
+    with lock.open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise StudioError("device_busy", "同じ端末を別の処理が使用中です") from error
+        yield
+
+
+def error_code(error):
+    if isinstance(error, StudioError):
+        return error.code
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "adb_timeout"
+    if isinstance(error, subprocess.CalledProcessError):
+        return "adb_failed"
+    if isinstance(error, (ValueError, KeyError, TypeError)):
+        return "invalid_data"
+    if isinstance(error, OSError):
+        return "io_failed"
+    return "operation_failed"
+
+
+def cli(entry):
+    try:
+        entry()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        code = "interrupted" if isinstance(error, KeyboardInterrupt) else error_code(error)
+        print(json.dumps({"ok": False, "code": code}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(130 if code == "interrupted" else 1) from None
+
+
 class Studio:
     def __init__(self, adb="adb", serial=None, runner=subprocess.run):
         self.adb, self.runner = adb, runner
-        rows = self.run("devices").decode().splitlines()
-        devices = [match[1] for row in rows if (match := re.fullmatch(r"\s*([A-Za-z0-9_-]+)\s+device\s*", row))
-                   and not match[1].startswith("emulator-")]
+        # -l の usb: 属性でTCP、エミュレーター、USBを識別できない端末を除外する。
+        rows = self.run("devices", "-l").decode().splitlines()
+        devices = [match[1] for row in rows
+                   if (match := re.fullmatch(r"\s*([A-Za-z0-9_-]+)\s+device\s+(.+)", row))
+                   and not match[1].startswith("emulator-")
+                   and any(field.startswith("usb:") and len(field) > 4 for field in match[2].split())]
         if (serial and serial not in devices) or (not serial and len(devices) != 1):
-            raise RuntimeError("対象の物理端末を一意に選択できません")
+            raise StudioError("device_selection", "対象のUSB端末を一意に選択できません")
         self.serial = serial or devices[0]
 
     def run(self, *args):
@@ -48,8 +101,15 @@ class Studio:
         report = raw.replace(b"\r", b"")
         body, mark, remainder = report.rpartition(("\n" + MARK + "\n").encode())
         if not mark or remainder:
-            raise RuntimeError("ADB上の操作に失敗しました")
+            raise StudioError("remote_failed", "ADB上の操作に失敗しました")
         return body
+
+    def input_shell(self, command):
+        try:
+            self.shell(command)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            # 端末側で実行済みの可能性があるため、呼び出し側は再送しない。
+            raise StudioError("input_uncertain", "端末操作の完了を確認できません") from error
 
     def identify(self):
         board = self.shell("cat /opt/muos/device/config/board/name").decode().strip()
@@ -71,38 +131,32 @@ class Studio:
         return png
 
     def key(self, key):
-        if key not in KEYS:
-            raise ValueError("未対応のキー")
-        self.shell(
-            'set -- $(pidof muinput); [ "$#" -eq 1 ] || exit 1; '
-            'exe=$(readlink "/proc/$1/exe"); case "$exe" in /opt/muos/*) ;; *) exit 1 ;; esac; '
-            'test -S /run/muinput/remote.sock && '
-            f'''trap '"$exe" --send "{key} 0"' EXIT; "$exe" --send "{key} 1" && sleep 0.12'''
-        )
+        self.press([key], 120)
 
     @staticmethod
     def validate_press(keys, hold_ms):
         if not 1 <= len(keys) <= 3 or len(set(keys)) != len(keys) or any(key not in KEYS for key in keys):
             raise ValueError("対応外または重複したキーです")
-        if not 30 <= hold_ms <= 1000:
+        if type(hold_ms) is not int or not 30 <= hold_ms <= 1000:
             raise ValueError("長押し時間は30〜1000msです")
 
     def press(self, keys, hold_ms):
         self.validate_press(keys, hold_ms)
         down = shlex.quote("\n".join(f"{key} 1" for key in keys))
         up = shlex.quote("\n".join(f"{key} 0" for key in keys))
-        # 同じデータグラムで押下し、正常終了・シグナル時の解放を登録する。
-        self.shell(
+        # まとめて送信し、通常の成功はキー解放の成功まで確認する。
+        self.input_shell(
             'set -- $(pidof muinput); [ "$#" -eq 1 ] || exit 1; '
             'exe=$(readlink "/proc/$1/exe"); case "$exe" in /opt/muos/*) ;; *) exit 1 ;; esac; '
             f'test -S /run/muinput/remote.sock && release={up} && '
-            "trap '\"$exe\" --send \"$release\"' EXIT && "
+            """trap '"$exe" --send "$release" >/dev/null 2>&1' EXIT && """
             "trap 'exit 129' HUP && trap 'exit 130' INT && trap 'exit 143' TERM && "
-            f'"$exe" --send {down} && sleep {hold_ms / 1000:.3f}' 
+            f'"$exe" --send {down} && sleep {hold_ms / 1000:.3f} && '
+            '"$exe" --send "$release" && trap - EXIT'
         )
 
     def picker(self):
-        self.shell("pidof muxlaunch >/dev/null && . /opt/muos/script/var/service.sh && FRONTEND restart muxtheme")
+        self.input_shell("pidof muxlaunch >/dev/null && . /opt/muos/script/var/service.sh && FRONTEND restart muxtheme")
 
     def themes(self):
         data = self.shell(
@@ -183,6 +237,11 @@ def main():
     if args.command in ("key", "theme-picker", "restore-boot") and not (args.operate and args.serial):
         parser.error("操作には --serial と --operate が必要です")
     device = Studio(args.adb, args.serial)
+    with device_session(device.serial):
+        dispatch(args, device)
+
+
+def dispatch(args, device):
     board = device.identify()
     if args.command == "identify":
         print(board)
@@ -218,4 +277,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    cli(main)

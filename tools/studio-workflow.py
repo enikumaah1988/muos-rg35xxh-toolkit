@@ -17,8 +17,11 @@ SPEC.loader.exec_module(studio)
 
 
 def image_hash(data, rect):
+    x1, y1, x2, y2 = rect
+    if not (0 <= x1 < x2 <= 640 and 0 <= y1 < y2 <= 480):
+        raise ValueError("識別領域が範囲外です")
     with Image.open(BytesIO(data)) as image:
-        if image.size != (640, 480):
+        if image.format != "PNG" or image.size != (640, 480):
             raise ValueError("参照画面は640×480が必要です")
         return hashlib.sha256(image.convert("RGB").crop(rect).tobytes()).hexdigest()
 
@@ -32,8 +35,12 @@ class Flow:
         if not (0 <= x1 < x2 <= 640 and 0 <= y1 < y2 <= 480 and (x2-x1)*(y2-y1) >= 16000):
             raise ValueError("識別領域が小さいか範囲外です")
         self.states = spec["states"]
+        if any(type(value) is not int for value in self.rect):
+            raise ValueError("識別領域は整数で指定してください")
         index = {}
         for name, state in self.states.items():
+            if not state["hashes"]:
+                raise ValueError("画面シグネチャが空です")
             for digest in state["hashes"]:
                 if digest in index or not re.fullmatch("[0-9a-f]{64}", digest):
                     raise ValueError("画面シグネチャが重複または不正です")
@@ -48,7 +55,7 @@ class Flow:
         for _ in range(2):
             actual, png = self.capture()
             if actual != state:
-                raise RuntimeError(f"画面が一致しません。期待={state} 実測={actual}")
+                raise studio.StudioError("unexpected_screen", "画面が一致しません")
         return png
 
     def transition(self, edge, evidence, i, timeout=3):
@@ -59,14 +66,21 @@ class Flow:
             self.device.press(edge["keys"], edge.get("hold_ms", 120))
         deadline = time.monotonic() + timeout
         while True:
-            actual, png = self.capture()
+            try:
+                actual, png = self.capture()
+            except (studio.subprocess.TimeoutExpired, studio.subprocess.CalledProcessError):
+                # 再試行は画面取得だけに限定する。
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+                continue
             if actual == edge["to"]:
                 self.require(actual)
                 (evidence / f"step-{i:02}.png").write_bytes(png)
                 return
             # 次画面の描画待ち中だけ既知の遷移元を許す。未知画面では操作を再送しない。
             if actual != edge["from"] or time.monotonic() >= deadline:
-                raise RuntimeError(f"画面遷移を確認できません。実測={actual}")
+                raise studio.StudioError("transition_unconfirmed", "画面遷移を確認できません")
             time.sleep(0.1)
 
     def record(self, out, name):
@@ -91,11 +105,11 @@ class Flow:
         if not edges or len(edges) > 30:
             raise ValueError("不正な遷移数です")
         current = start
-        for edge in edges:
+        for i, edge in enumerate(edges):
             if edge["from"] != current or edge["to"] not in self.states:
                 raise ValueError("遷移定義が連続していません")
             if edge.get("action") == "open-picker":
-                if target is None or edge["from"] != start or "keys" in edge:
+                if target is None or i != 0 or "keys" in edge:
                     raise ValueError("テーマ選択モジュールを開く位置が不正です")
             elif edge.get("action") is None:
                 self.device.validate_press(edge["keys"], edge.get("hold_ms", 120))
@@ -103,17 +117,23 @@ class Flow:
                 raise ValueError("不明な操作です")
             current = edge["to"]
         evidence.mkdir()
+        completed = 0
         try:
             self.require(start)
             self.record(evidence, "before")
             for i, edge in enumerate(edges, 1):
                 self.transition(edge, evidence, i)
+                completed = i
             if target is not None and self.device.read(studio.ACTIVE).decode().strip() != target:
-                raise RuntimeError("選択されたテーマ名が一致しません")
+                raise studio.StudioError("theme_mismatch", "選択されたテーマ名が一致しません")
             self.require(current)
             self.record(evidence, "after")
-        except (OSError, ValueError, RuntimeError, studio.subprocess.SubprocessError) as error:
-            (evidence / "stopped.json").write_text(json.dumps({"error": type(error).__name__})+"\n", encoding="utf-8")
+        except (OSError, ValueError, RuntimeError, studio.subprocess.SubprocessError, KeyboardInterrupt) as error:
+            code = "interrupted" if isinstance(error, KeyboardInterrupt) else studio.error_code(error)
+            (evidence / "stopped.json").write_text(
+                json.dumps({"ok": False, "code": code, "confirmed_steps": completed}) + "\n",
+                encoding="utf-8",
+            )
             raise
 
     def select(self, name, evidence):
@@ -165,6 +185,8 @@ def main():
     signature = sub.add_parser("signature")
     signature.add_argument("png", type=Path)
     signature.add_argument("region", type=int, nargs=4)
+    calibrate = sub.add_parser("calibrate")
+    calibrate.add_argument("manifest", type=Path)
     measure = sub.add_parser("metrics")
     measure.add_argument("png", type=Path)
     measure.add_argument("region", type=int, nargs=4)
@@ -189,12 +211,28 @@ def main():
     if args.command == "signature":
         print(image_hash(args.png.read_bytes(), args.region))
         return
+    if args.command == "calibrate":
+        source = json.loads(args.manifest.read_text(encoding="utf-8"))
+        region = source["region"]
+        states = {name: {"hashes": sorted({
+            image_hash((args.manifest.parent / filename).read_bytes(), region)
+            for filename in filenames
+        })} for name, filenames in source["captures"].items()}
+        profile = {"region": region, "states": states}
+        Flow(None, profile)
+        print(json.dumps(profile, ensure_ascii=False, indent=2))
+        return
     if args.command == "metrics":
         print(json.dumps(metrics(args.png, args.region, args.rgb)))
         return
     if args.command != "capture-series" and not (args.operate and args.serial):
         parser.error("入力操作には --serial と --operate が必要です")
     device = studio.Studio(args.adb, args.serial)
+    with studio.device_session(device.serial):
+        dispatch(args, device)
+
+
+def dispatch(args, device):
     device.identify()
     if args.command == "capture-series":
         burst(device, args.out, args.count, args.interval)
@@ -211,4 +249,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    studio.cli(main)
