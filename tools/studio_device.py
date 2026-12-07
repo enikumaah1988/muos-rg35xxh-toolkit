@@ -154,6 +154,8 @@ def run_cancellable(argv, timeout, cancelled):
 
 
 class Studio:
+    physical_backend = True
+
     def __init__(self, adb="adb", serial=None, runner=subprocess.run, *,
                  environment_probe: EnvironmentProbe | None = None):
         self.adb, self.runner = adb, runner
@@ -333,6 +335,8 @@ class Studio:
         return self.baseline()
 
     def restore_boot(self, source, expected, operations):
+        if operations.backend is not self:
+            raise StudioError("binding_mismatch", "復元対象と操作許可が一致しません")
         if len(expected) != 2 or any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in expected):
             raise ValueError("復元前SHA-256が不正です")
         baseline, originals = load_baseline(source)
@@ -355,6 +359,8 @@ class Studio:
             self.restore_from_bytes(originals, details, current, checkpoint)
 
     def recover_boot(self, source, operations):
+        if operations.backend is not self:
+            raise StudioError("binding_mismatch", "復旧対象と操作許可が一致しません")
         baseline, originals = load_baseline(source)
         data, current = operations.ready_for_boot_recovery(baseline, self.observe_recovery)
         details = data["pending"]["details"]

@@ -132,7 +132,7 @@ class SafetyTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.path = self.root / "state.json"
         self.mock = SafetyMock()
-        self.operations = Operations(self.mock, SafetyState(self.path), authorised=True)
+        self.operations = Operations(self.mock, SafetyState(self.path, serial=self.mock.serial), authorised=True)
 
     def approve_mock(self):
         files = {"synthetic": "baseline"}
@@ -155,9 +155,7 @@ class SafetyTest(unittest.TestCase):
                 studio.main()
             self.assertEqual(error.exception.code, 1)
             self.assertEqual(json.loads(output.getvalue())["code"], "mono_unverified")
-        route = {"region": [0, 40, 640, 430], "states": {"home": {
-            "hashes": [workflow.image_hash(self.mock.screenshot(), (0, 40, 640, 430))]
-        }}}
+        route = calibrated_route(self.mock)
         self.mock.press = Mock()
         flow = workflow.Flow(self.mock, route, self.operations)
         with self.assertRaisesRegex(StudioError, "MONO"):
@@ -512,6 +510,21 @@ with Operations(None, state, authorised=True).resume_boot(state.read()):
                 self.assertEqual(error.exception.code, "profile_mismatch")
                 self.mock.press.assert_not_called()
 
+    def test_later_invalid_active_is_rejected_before_any_input(self):
+        self.approve_mock()
+        flow = workflow.Flow(self.mock, calibrated_route(self.mock), self.operations)
+        self.mock.press = Mock()
+        base = {"from": "home", "to": "home", "keys": ["a"]}
+        initial = digest(self.mock.active)
+        for value in (None, 123, "invalid", "f" * 64):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                flow.sequence("home", [base, {**base, "from_active_sha256": value,
+                                              "to_active_sha256": initial}], self.root / "never")
+        with self.assertRaises(ValueError):
+            flow.sequence("home", [base, {**base, "to_active_sha256": initial}], self.root / "never")
+        self.mock.press.assert_not_called()
+        self.assertIsNone(self.operations.state.read()["pending"])
+
     def test_deadline_reaches_transport_and_late_success_is_rejected(self):
         clock = [100.0]
 
@@ -595,7 +608,9 @@ with Operations(None, state, authorised=True).resume_boot(state.read()):
 
                 device = studio.Studio(runner=runner)
                 action = Mock()
-                service = Operations(device, SafetyState(), authorised=True, simulated=True)
+                synthetic = MockDevice()
+                synthetic.screenshot = device.screenshot
+                service = Operations(synthetic, SafetyState(), authorised=True, simulated=True)
                 for probe in (device.screenshot,
                               lambda: service.manual(action, digest(broken)),
                               lambda: workflow.image_hash(broken, [0, 40, 640, 430])):

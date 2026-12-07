@@ -48,6 +48,10 @@ class MockAdb:
         return CompletedProcess(argv, 0, output, b"")
 
 
+class SyntheticStudio(studio.Studio):
+    physical_backend = False
+
+
 def mock_operations(device):
     return studio.Operations(device, studio.SafetyState(), authorised=True, simulated=True)
 
@@ -80,7 +84,7 @@ class StudioTest(unittest.TestCase):
             calls.append(command)
             raise studio.subprocess.TimeoutExpired("mock", 1)
 
-        device = studio.Studio(runner=MockAdb())
+        device = SyntheticStudio(runner=MockAdb())
         device.shell = failing
         with self.assertRaises(studio.StudioError) as error:
             device.press(["a", "x"], 600)
@@ -121,7 +125,7 @@ class StudioTest(unittest.TestCase):
             device.key("reboot")
 
     def test_backup_hashes_and_no_overwrite(self):
-        device = studio.Studio(runner=MockAdb())
+        device = SyntheticStudio(runner=MockAdb())
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "snapshot"
             device.snapshot(out)
@@ -134,7 +138,7 @@ class StudioTest(unittest.TestCase):
                 device.restore_boot(out, ["0" * 64, "0" * 64], mock_operations(device))
 
     def test_restore_writes_fixed_bmp_paths_and_checks_output(self):
-        device = studio.Studio(runner=MockAdb())
+        device = SyntheticStudio(runner=MockAdb())
         bmp = BytesIO()
         Image.new("RGB", (640, 480)).save(bmp, format="BMP")
         baseline = bmp.getvalue()

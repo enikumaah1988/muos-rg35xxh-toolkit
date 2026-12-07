@@ -23,10 +23,13 @@ class Flow:
     def __init__(self, device, spec, operations=None):
         self.device = device
         self.spec = spec
+        if operations is not None and operations.backend is not device:
+            raise studio.StudioError("binding_mismatch", "画面照合対象と操作許可が一致しません")
         self.operations = operations
         self.confirmed_steps = 0
         self.evidence_directory = None
         self.image_sha256 = []
+        self.evidence_failed = False
         self.rect = tuple(spec["region"])
         x1, y1, x2, y2 = self.rect
         if not (0 <= x1 < x2 <= 640 and 0 <= y1 < y2 <= 480 and (x2-x1)*(y2-y1) >= 16000):
@@ -85,11 +88,22 @@ class Flow:
             raise studio.StudioError("profile_mismatch", "画面プロファイルの適用条件が不正です")
         return applicability.get("start_active_sha256")
 
+    def active_pair(self, edge, previous):
+        keys = ("from_active_sha256", "to_active_sha256")
+        present = [key in edge for key in keys]
+        if any(present) and (not all(present) or not all(sha256_value(edge[key]) for key in keys)):
+            raise ValueError("明示した active 条件には有効な SHA-256 が必要です")
+        before, after = (edge[keys[0]], edge[keys[1]]) if all(present) else (previous, previous)
+        if (previous is not None and not sha256_value(previous)) or (
+            not self.operations.simulated and not (sha256_value(before) and sha256_value(after))
+        ):
+            raise ValueError("active の照合条件が不正です")
+        return before, after
+
     def transition(self, edge, evidence, i, timeout=3, target=None, cancelled=None):
         deadline = Deadline.start(timeout, cancelled)
         start_active = self.starting_active()
-        before_active = edge.get("from_active_sha256", start_active)
-        after_active = edge.get("to_active_sha256", before_active)
+        before_active, after_active = self.active_pair(edge, start_active)
 
         def recognise():
             deadline.remaining()
@@ -109,8 +123,11 @@ class Flow:
             self.check_profile(starting=False)
             if target is not None and self.device.read(studio.ACTIVE).decode().strip() != target:
                 raise studio.StudioError("theme_mismatch", "選択されたテーマ名が一致しません")
-            (evidence / f"step-{i:02}.png").write_bytes(png)
             self.image_sha256.append(studio.digest(png))
+            try:
+                (evidence / f"step-{i:02}.png").write_bytes(png)
+            except OSError:
+                self.evidence_failed = True
 
         with self.device.time_budget(deadline):
             deadline.remaining()
@@ -145,12 +162,17 @@ class Flow:
         except RuntimeError:
             # 機種ノードが使えないときは証跡から分かるよう欠損を記録する。
             pass
-        (out / f"{name}.png").write_bytes(png)
         self.image_sha256.append(studio.digest(png))
-        (out / f"{name}.json").write_text(json.dumps({
-            "time_utc": datetime.now(timezone.utc).isoformat(),
-            "settings": settings, "screen_colour_temperature": colour, "boot_sha256": boot, "png_sha256": studio.digest(png),
-        }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            (out / f"{name}.png").write_bytes(png)
+            (out / f"{name}.json").write_text(json.dumps({
+                "time_utc": datetime.now(timezone.utc).isoformat(),
+                "settings": settings, "screen_colour_temperature": colour,
+                "boot_sha256": boot, "png_sha256": studio.digest(png),
+            }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            self.evidence_failed = True
+
 
     def sequence(self, start, edges, evidence, target=None, *, timeout=3, cancelled=None):
         if start not in self.states or not edges or len(edges) > 30:
@@ -159,13 +181,11 @@ class Flow:
         active = self.starting_active()
         qualified = []
         for i, edge in enumerate(edges):
-            before = edge.get("from_active_sha256", active)
-            after = edge.get("to_active_sha256", before)
-            if (before != active or (before is not None and not sha256_value(before))
-                    or (after is not None and not sha256_value(after))
-                    or ("to_active_sha256" in edge) != ("from_active_sha256" in edge)):
-                raise ValueError("active の遷移条件が不正です")
-            qualified.append({**edge, "from_active_sha256": before, "to_active_sha256": after})
+            before, after = self.active_pair(edge, active)
+            if before != active:
+                raise ValueError("active の遷移条件が連続していません")
+            qualified.append({**edge, "from_active_sha256": before, "to_active_sha256": after}
+                             if before is not None else edge)
             active = after
             if edge["from"] != current or edge["to"] not in self.states:
                 raise ValueError("遷移定義が連続していません")
@@ -193,10 +213,13 @@ class Flow:
             self.record(evidence, "after")
         except (OSError, ValueError, RuntimeError, studio.subprocess.SubprocessError, KeyboardInterrupt) as error:
             code = "interrupted" if isinstance(error, KeyboardInterrupt) else studio.error_code(error)
-            (evidence / "stopped.json").write_text(
-                json.dumps({"ok": False, "code": code, "confirmed_steps": self.confirmed_steps}) + "\n",
-                encoding="utf-8",
-            )
+            try:
+                (evidence / "stopped.json").write_text(
+                    json.dumps({"ok": False, "code": code, "confirmed_steps": self.confirmed_steps}) + "\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                self.evidence_failed = True
             raise
 
     def select(self, name, evidence, **options):

@@ -48,7 +48,7 @@ def main():
     device = Studio(args.adb, args.serial)
     operations = Operations(device, SafetyState.for_device(device.serial),
                             authorised=args.operate and bool(args.serial))
-    report(StudioService(device, operations).execute(to_request(args)))
+    report(StudioService(device, operations, audit=True).execute(to_request(args)))
 
 
 def to_request(args):

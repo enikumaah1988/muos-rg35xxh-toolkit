@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import studio_device as backend
 from studio_flow import Flow, capture_frames
-from studio_io import private_output
+from studio_io import REPOSITORY, private_output
 from studio_safety import Operations, SafetyState, StudioError, digest, fingerprint
 
 
@@ -108,6 +108,8 @@ class Result:
     confirmed_steps: int = 0
     image_sha256: list[str] = field(default_factory=list)
     elapsed_ms: int = 0
+    operation_ids: list[str] = field(default_factory=list)
+    evidence_code: str = "not_requested"
     value: object = None
     frame: bytes | None = None
 
@@ -125,7 +127,7 @@ def report(result):
 
 
 class StudioService:
-    def __init__(self, device=None, operations=None, *, simulated=False):
+    def __init__(self, device=None, operations=None, *, simulated=False, audit=False, connected=True):
         if simulated and isinstance(device, backend.Studio):
             raise ValueError("ADB バックエンドにモック権限は使えません")
         if device is not None and operations is None and not simulated:
@@ -135,11 +137,60 @@ class StudioService:
             Operations(device, SafetyState(), authorised=True, simulated=True) if device else None
         )
         self.simulated = simulated
+        self.audit = audit
+        self.connected = connected and device is not None
+        self.phase = None
         if self.operations is not None and self.operations.simulated != simulated:
             raise ValueError("操作モードと安全台帳の種類が一致しません")
         self.busy = Lock()
         self.cancelled = Event()
         self.backup = None
+        if self.operations is not None:
+            self.validate_binding()
+
+    def validate_binding(self):
+        if self.device is None or self.operations is None:
+            raise StudioError("disconnected", "端末は未接続です")
+        if self.simulated and isinstance(self.device, backend.Studio):
+            raise StudioError("binding_mismatch", "実機ではモック権限を使用できません")
+        self.operations.bind(self.device, self.simulated, canonical=isinstance(self.device, backend.Studio))
+        return self.operations.serial
+
+    def connect(self):
+        return self.change_connection(True)
+
+    def disconnect(self):
+        return self.change_connection(False)
+
+    def change_connection(self, connect):
+        result = Result("connect" if connect else "disconnect")
+        if not self.busy.acquire(blocking=False):
+            result.ok, result.code = False, "device_busy"
+            return result
+        self.phase = "connecting" if connect else None
+        self.connected = False
+        try:
+            if connect:
+                self.check_cancelled()
+                serial = self.validate_binding()
+                with (nullcontext() if self.simulated else backend.device_session(serial)):
+                    scope = getattr(self.device, "cancellation_scope", None)
+                    with scope(self.cancelled.is_set) if scope else nullcontext():
+                        self.device.identify()
+                        self.check_cancelled()
+                self.connected = True
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            result.ok, result.code = False, backend.error_code(error)
+        finally:
+            self.phase = None
+            result.safety = self.safety_status()
+            self.busy.release()
+        return result
+
+    def session_status(self):
+        if self.cancelled.is_set() and self.connected:
+            return "stopping"
+        return self.phase or self.safety_status()
 
     def check_cancelled(self):
         if self.cancelled.is_set():
@@ -157,24 +208,30 @@ class StudioService:
         self.flow = None
         self.audit_directory = None
         try:
-            if self.device is None:
+            if not self.connected:
                 raise StudioError("disconnected", "端末は未接続です")
+            serial = self.validate_binding()
+            self.phase = "busy"
             self.check_cancelled()
-            with (nullcontext() if self.simulated else backend.device_session(self.device.serial)):
+            with (nullcontext() if self.simulated else backend.device_session(serial)):
                 scope = getattr(self.device, "cancellation_scope", None)
                 with scope(self.cancelled.is_set) if scope else nullcontext():
                     result.target = {"mode": "mock" if self.simulated else "device",
                                      "board": self.device.identify()}
-                    self.perform(request, result)
+                    with self.operations.trace(result.run_id, result.operation_ids):
+                        self.perform(request, result)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError,
                 KeyboardInterrupt) as error:
             result.ok = False
             result.code = "interrupted" if isinstance(error, KeyboardInterrupt) else backend.error_code(error)
+            if isinstance(error, ConnectionError) or result.code == "device_disconnected":
+                self.connected = False
             if isinstance(error, KeyboardInterrupt):
                 self.cancelled.set()
         finally:
             try:
-                self.finish(result, started)
+                self.phase = None
+                self.finish(request, result, started)
             finally:
                 self.busy.release()
         return result
@@ -202,11 +259,11 @@ class StudioService:
         except (OSError, ValueError, StudioError):
             return "state_unavailable"
         state = self.operations.status(data["pending"])
-        if state == "ready" and not self.simulated:
+        if state == "ready" and self.connected and not self.simulated:
             return "read_only"
-        return state
+        return "disconnected" if not self.connected and state == "ready" else state
 
-    def finish(self, result, started):
+    def finish(self, request, result, started):
         result.safety = self.safety_status()
         result.elapsed_ms = round((time.monotonic() - started) * 1000)
         if self.flow is not None:
@@ -221,12 +278,20 @@ class StudioService:
                     result.target["approved_identity_sha256"] = fingerprint(identity)
             except (OSError, ValueError, StudioError):
                 pass
+        if self.flow is not None and self.flow.evidence_failed:
+            result.evidence_code = "evidence_write_failed"
+        paths = []
         if self.audit_directory is not None:
-            try:
-                backend.write_json(self.audit_directory / "operation.json", result.evidence())
-            except OSError:
-                if result.ok:
-                    result.ok, result.code = False, "evidence_write_failed"
+            paths.append(self.audit_directory / "operation.json")
+        try:
+            if self.audit and isinstance(request, (Input, Theme, Scenario, Recovery)):
+                paths.append(private_output(REPOSITORY / "local" / "device-data" / f"run-{result.run_id}.json"))
+            if paths and result.evidence_code == "not_requested":
+                result.evidence_code = "saved"
+            for path in paths:
+                backend.write_json(path, result.evidence())
+        except (OSError, StudioError, subprocess.SubprocessError):
+            result.evidence_code = "evidence_write_failed"
 
     def output(self, path):
         return path if self.simulated else private_output(path)

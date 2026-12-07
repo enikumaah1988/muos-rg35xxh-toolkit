@@ -40,16 +40,17 @@ def reject_redirects(root, path):
 
 
 class SafetyState:
-    def __init__(self, path=None, *, repository=None):
+    def __init__(self, path=None, *, repository=None, serial=None):
         self.path = path
         self.repository = repository
+        self.serial = serial
         self.memory = {"version": 3, "pending": None, "mono": None, "last_recovery": None}
 
     @classmethod
     def for_device(cls, serial):
         repository = Path(__file__).resolve().parent.parent
         return cls(repository / "local" / "safety" / (digest(serial.encode("utf-8")) + ".json"),
-                   repository=repository)
+                   repository=repository, serial=serial)
 
     def read(self):
         if self.path is None:
@@ -126,10 +127,43 @@ def sha256_value(value):
 
 class Operations:
     def __init__(self, backend, state, *, authorised, simulated=False):
+        if simulated and getattr(backend, "physical_backend", False):
+            raise ValueError("実機バックエンドではモックの操作許可を使用できません")
         if state.path is None and not simulated:
             raise ValueError("実機の操作には永続台帳が必要です")
         self.backend, self.state, self.authorised = backend, state, authorised
         self.simulated = simulated
+        self.serial = getattr(backend, "serial", None)
+        self.bound_state = state
+        self.bound_path = state.path
+        self.run_id = None
+        self.operation_ids = None
+
+    def bind(self, device, simulated, *, canonical=False):
+        if (self.backend is not device or self.simulated != simulated
+                or self.serial != getattr(device, "serial", None)
+                or self.state is not self.bound_state or self.state.path != self.bound_path):
+            raise StudioError("binding_mismatch", "端末と操作許可が一致しません")
+        if not simulated:
+            if not self.serial:
+                raise StudioError("binding_mismatch", "端末識別子がありません")
+            expected = SafetyState.for_device(self.serial)
+            if (self.state.serial != self.serial or self.state.path is None
+                    or (canonical and (self.state.path != expected.path
+                                       or self.state.repository != expected.repository))):
+                raise StudioError("binding_mismatch", "端末と永続安全台帳が一致しません")
+
+    @contextmanager
+    def trace(self, run_id, operation_ids):
+        self.run_id, self.operation_ids = run_id, operation_ids
+        try:
+            yield
+        finally:
+            self.run_id = self.operation_ids = None
+
+    def track(self, pending):
+        if self.operation_ids is not None and pending["id"] not in self.operation_ids:
+            self.operation_ids.append(pending["id"])
 
     def live_identity(self):
         board = self.backend.identify()
@@ -179,8 +213,11 @@ class Operations:
     def operation(self, risk, *, data, details=None):
         pending = {"risk": risk, "id": uuid4().hex, "details": details, "status": "state_unknown",
                    "identity": None if self.simulated else data["mono"]["identity"]}
+        if self.run_id is not None:
+            pending["run_id"] = self.run_id
         data["pending"] = pending
         self.state.write(data)
+        self.track(pending)
         yield lambda: self.state.write(data)
         data["pending"] = None
         self.state.write(data)
@@ -237,6 +274,7 @@ class Operations:
         pending = self.state.read()["pending"]
         if pending is None:
             raise StudioError("no_pending_operation", "再照合が必要な操作はありません")
+        self.track(pending)
         self.backend.identify()
         observed = observe(pending)
         if observe(pending) != observed:
@@ -284,6 +322,9 @@ class Operations:
                 raise StudioError("input_recovery_unverified", "キー解放と残留処理停止の確認記録が必要です")
             recovered = {"id": pending["id"], "confirmation": confirmation,
                          "result": "input_verified", "record_sha256": fingerprint(input_record)}
+        if self.run_id is not None:
+            recovered["run_id"] = self.run_id
+            recovered["origin_run_id"] = pending.get("run_id")
         data["last_recovery"] = recovered
         data["pending"] = None
         self.state.write(data)
@@ -294,6 +335,9 @@ class Operations:
         pending = data["pending"]
         pending["status"] = "state_unknown"
         pending.pop("approved_hashes", None)
+        if self.run_id is not None:
+            pending["recovery_run_id"] = self.run_id
+        self.track(pending)
         self.state.write(data)
         yield lambda: self.state.write(data)
         pending["status"] = "recovery_only"

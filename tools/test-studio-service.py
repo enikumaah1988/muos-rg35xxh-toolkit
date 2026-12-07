@@ -16,7 +16,7 @@ from studio_device import Studio, run_cancellable
 from studio_flow import capture_frames
 from studio_io import REPOSITORY
 from studio_mock import MockDevice
-from studio_safety import StudioError, digest
+from studio_safety import Operations, SafetyState, StudioError, digest
 from studio_service import CaptureSeries, Input, Read, ReadKind, Stop, StudioService
 
 
@@ -133,6 +133,60 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(report["image_sha256"], [digest((output / "screen.png").read_bytes())])
         rejected = service.execute(Read(ReadKind.EVIDENCE, REPOSITORY / "docs" / "forbidden"))
         self.assertEqual(rejected.code, "unsafe_output")
+
+
+    def test_binding_rejects_foreign_object_and_ledger_before_transport(self):
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, b"unit device usb:1-1\n"))
+        first, second = Studio(runner=runner), Studio(runner=runner)
+        own = SafetyState.for_device(first.serial)
+        foreign = SafetyState.for_device("other")
+        for operations in (Operations(second, own, authorised=False),
+                           Operations(first, foreign, authorised=False),
+                           Operations(first, SafetyState(own.path.with_name("wrong.json"),
+                                                         repository=own.repository, serial=first.serial),
+                                      authorised=False)):
+            with self.assertRaisesRegex(StudioError, "一致"):
+                StudioService(first, operations)
+        service = StudioService(first, Operations(first, own, authorised=False))
+        first.serial = "changed"
+        self.assertEqual(service.execute(Read(ReadKind.IDENTIFY)).code, "binding_mismatch")
+        self.assertEqual(runner.call_count, 2)
+
+    def test_connection_loss_retains_journal_and_audit_links_recovery(self):
+        device = MockDevice()
+        service = StudioService(device, simulated=True, connected=False)
+        request = Input(("down",), digest(device.screenshot()))
+        self.assertEqual(service.execute(request).code, "disconnected")
+        self.assertTrue(service.connect().ok)
+        self.assertEqual(service.disconnect().safety, "disconnected")
+        self.assertTrue(service.connect().ok)
+        with patch.object(device, "press", side_effect=ConnectionError):
+            interrupted = service.execute(request)
+        self.assertFalse(service.connected)
+        pending = service.operations.state.read()["pending"]
+        self.assertEqual(pending["run_id"], interrupted.run_id)
+        self.assertEqual(interrupted.operation_ids, [pending["id"]])
+        self.assertEqual(service.connect().safety, "state_unknown")
+        self.assertEqual(service.execute(request).code, "state_unknown")
+        ids = []
+        with service.operations.trace("recovery-run", ids):
+            observed = service.operations.inspect(device.observe_recovery)
+            token = observed["confirmation"]
+            record = {"confirmation": token, "keys_released": True, "processing_stopped": True,
+                      "method": "合成確認"}
+            service.operations.acknowledge(token, device.observe_recovery, input_record=record)
+        self.assertEqual(ids, interrupted.operation_ids)
+        self.assertEqual(service.operations.state.read()["last_recovery"]["origin_run_id"], interrupted.run_id)
+
+    def test_audit_failure_does_not_report_failed_device_operation(self):
+        device = MockDevice()
+        service = StudioService(device, simulated=True, audit=True)
+        with patch("studio_service.backend.write_json", side_effect=PermissionError):
+            result = service.execute(Input(("down",), digest(device.screenshot())))
+        self.assertTrue(result.ok)
+        self.assertEqual(result.evidence_code, "evidence_write_failed")
+        self.assertEqual(device.cursor, 1)
+        self.assertEqual(len(result.operation_ids), 1)
 
 
 if __name__ == "__main__":

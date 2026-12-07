@@ -11,7 +11,7 @@ from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout,
-    QLabel, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QLabel, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from studio_mock import MockDevice
@@ -27,7 +27,7 @@ class StudioWindow(QWidget):
     def __init__(self, device):
         super().__init__()
         self.device = device
-        self.service = StudioService(device, simulated=device is not None)
+        self.service = StudioService(device, simulated=device is not None, audit=True, connected=False)
         self.operations = self.service.operations
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="studio-device")
         self.pending = None
@@ -40,6 +40,8 @@ class StudioWindow(QWidget):
         self.frames = []
         self.current_theme = None
         self.previous_theme = None
+        self.selected_keys = []
+        self.connecting = False
         self.mutation_widgets = []
         self.read_widgets = []
         self.poller = QTimer(self, interval=15)
@@ -85,6 +87,8 @@ class StudioWindow(QWidget):
         status.setWordWrap(True)
         status.setStyleSheet("color: #9af1dc; padding-bottom: 8px;")
         device_layout.addWidget(status)
+        self.connection_button = self.button("接続確認", self.toggle_connection)
+        device_layout.addWidget(self.connection_button)
 
         columns = QHBoxLayout()
         root.addLayout(columns, 1)
@@ -144,6 +148,20 @@ class StudioWindow(QWidget):
             shortcut.setAutoRepeat(False)
             shortcut.activated.connect(send)
         control_layout.addWidget(QLabel("方向キー / Z・X・A・S / Esc"))
+        row = QHBoxLayout()
+        self.combination = QCheckBox("長押し・同時押し")
+        self.combination.toggled.connect(lambda _: self.clear_keys())
+        self.hold = QSpinBox()
+        self.hold.setRange(30, 1000)
+        self.hold.setValue(600)
+        self.hold.setSuffix(" ms")
+        self.send_keys = self.button("送信", self.send_combination)
+        for widget in (self.combination, self.hold, self.send_keys):
+            row.addWidget(widget)
+            self.mutation_widgets.append(widget)
+        control_layout.addLayout(row)
+        self.key_selection = QLabel("選択キーなし")
+        control_layout.addWidget(self.key_selection)
 
         settings, settings_layout = self.group("Theme / テーマ")
         right.addWidget(settings)
@@ -180,7 +198,7 @@ class StudioWindow(QWidget):
         self.read_widgets.append(evidence)
         self.update_controls()
         if device is not None:
-            self.submit(Read(ReadKind.STATUS), self.populate)
+            self.toggle_connection()
         else:
             self.note("実機は未接続です。環境取得の確認を待っています。")
 
@@ -227,24 +245,59 @@ class StudioWindow(QWidget):
     def update_controls(self):
         stopped = self.service.cancelled.is_set()
         idle = self.pending is None and not self.closing
-        connected = self.device is not None
+        connected = self.service.connected
         writable = idle and connected and not stopped and self.safety == "ready"
         for widget in self.mutation_widgets:
             widget.setEnabled(writable)
         for widget in self.read_widgets:
             widget.setEnabled(idle and connected and not stopped)
+        self.hold.setEnabled(writable and self.combination.isChecked())
+        self.send_keys.setEnabled(writable and bool(self.selected_keys))
+        self.connection_button.setEnabled(self.device is not None and idle and not stopped)
+        self.connection_button.setText("切断" if connected else "接続確認")
         self.restore_button.setEnabled(writable and self.backup)
         self.rollback.setEnabled(writable and self.previous_theme is not None)
-        self.stop_button.setEnabled(connected and not stopped)
-        self.resume_button.setEnabled(connected and idle and stopped)
+        self.stop_button.setEnabled((connected or self.connecting) and not stopped)
+        self.resume_button.setEnabled(self.device is not None and idle and stopped)
         self.live.setEnabled(connected and not stopped and not self.closing)
         labels = {"ready": "操作可能", "state_unknown": "状態不明・入力禁止",
                   "recovery_only": "復旧専用", "disconnected": "未接続",
                   "read_only": "読み取り専用", "state_unavailable": "台帳の状態を確認できません"}
-        status = labels.get(self.safety, self.safety)
+        status = "接続確認中" if self.connecting else labels.get(self.safety, self.safety)
         busy = " ｜ 処理中" if not idle else ""
         stop = " ｜ 停止要求済み" if stopped else ""
         self.safety_label.setText(f"安全状態　{status}{busy}{stop}")
+
+    def toggle_connection(self):
+        if self.device is None or self.pending is not None or self.closing or self.service.cancelled.is_set():
+            return
+        self.connecting = not self.service.connected
+        self.callback = self.connection_finished
+        work = self.service.connect if self.connecting else self.service.disconnect
+        self.pending = self.worker.submit(work)
+        self.update_controls()
+        self.poller.start()
+
+    def connection_finished(self, _result):
+        if self.service.connected:
+            self.submit(Read(ReadKind.STATUS), self.populate)
+        else:
+            self.clear_view()
+
+    def clear_view(self):
+        self.frame = self.reference = None
+        self.frames = []
+        self.current_theme = self.previous_theme = None
+        self.timer.stop()
+        self.live.setChecked(False)
+        self.clear_keys()
+        blocked = self.theme.blockSignals(True)
+        try:
+            self.theme.clear()
+        finally:
+            self.theme.blockSignals(blocked)
+        self.canvas.clear()
+        self.show_frame()
 
     def submit(self, request, callback=None):
         if self.pending is not None or self.closing or self.service.cancelled.is_set():
@@ -260,6 +313,7 @@ class StudioWindow(QWidget):
             return
         future, callback = self.pending, self.callback
         self.pending = self.callback = None
+        self.connecting = False
         self.poller.stop()
         try:
             result = future.result()
@@ -269,12 +323,17 @@ class StudioWindow(QWidget):
             self.stop()
         else:
             self.safety = result.safety
+            if result.evidence_code == "evidence_write_failed":
+                self.note(f"証跡の保存に失敗 [{result.run_id[:8]}]")
             if result.frame is not None:
                 self.frame = result.frame
                 self.show_frame()
             if not result.ok:
                 self.note(f"モック操作を停止しました [{result.code}] {result.run_id[:8]}")
-                self.sync_theme()
+                if self.service.connected:
+                    self.sync_theme()
+                else:
+                    self.clear_view()
             else:
                 if callback is not None:
                     callback(result)
@@ -289,6 +348,7 @@ class StudioWindow(QWidget):
         self.current_theme = result.value["theme"]
         blocked = self.theme.blockSignals(True)
         try:
+            self.theme.clear()
             self.theme.addItems(result.value["themes"])
             self.theme.setCurrentText(self.current_theme)
         finally:
@@ -303,9 +363,30 @@ class StudioWindow(QWidget):
         finally:
             self.theme.blockSignals(blocked)
 
+    def clear_keys(self):
+        self.selected_keys.clear()
+        self.key_selection.setText("選択キーなし")
+        self.update_controls()
+
     def tap(self, key):
-        if self.frame is not None and self.safety == "ready":
+        if (self.frame is None or self.safety != "ready" or self.pending is not None
+                or not self.service.connected or self.service.cancelled.is_set()):
+            return
+        if self.combination.isChecked():
+            if key in self.selected_keys:
+                self.selected_keys.remove(key)
+            elif len(self.selected_keys) < 3:
+                self.selected_keys.append(key)
+            self.key_selection.setText(" + ".join(self.selected_keys) or "選択キーなし")
+            self.update_controls()
+        else:
             self.submit(Input((key,), digest(self.frame)), lambda _: self.note(f"入力: {key}"))
+
+    def send_combination(self):
+        if self.frame is not None and self.safety == "ready" and self.selected_keys:
+            request = Input(tuple(self.selected_keys), digest(self.frame), self.hold.value())
+            if self.submit(request):
+                self.clear_keys()
 
     def select_theme(self, theme):
         if self.frame is None or self.safety != "ready":
@@ -377,6 +458,7 @@ class StudioWindow(QWidget):
         self.timer.stop()
         self.live.setChecked(False)
         self.service.execute(Stop())
+        self.clear_keys()
         self.note("操作停止を要求しました")
         self.update_controls()
 

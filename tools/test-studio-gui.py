@@ -210,5 +210,43 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(disconnected.service.execute(Input(("a",), "0" * 64)).code, "disconnected")
 
 
+    def test_gui_hold_and_combination_send_once(self):
+        win = self.window
+        with patch.object(win.device, "press", wraps=win.device.press) as press:
+            win.combination.setChecked(True)
+            win.hold.setValue(30)
+            win.tap("a")
+            press.assert_not_called()
+            win.send_keys.click()
+            self.wait_idle()
+            press.assert_called_once_with(("a",), 30)
+            win.hold.setValue(1000)
+            for key in ("a", "b", "x", "y"):
+                win.tap(key)
+            win.send_keys.click()
+            self.wait_idle()
+            self.assertEqual(press.call_args.args, (("a", "b", "x"), 1000))
+            win.tap("y")
+            win.stop()
+            win.send_keys.click()
+            self.assertEqual(press.call_count, 2)
+            self.assertEqual(win.selected_keys, [])
+
+    def test_mock_disconnect_reconnect_keeps_mode(self):
+        win = self.window
+        win.connection_button.click()
+        self.wait_idle()
+        self.assertFalse(win.service.connected)
+        self.assertIsNone(win.frame)
+        self.assertFalse(win.theme.isEnabled())
+        win.stop()
+        self.assertTrue(win.resume_button.isEnabled())
+        win.resume_button.click()
+        win.connection_button.click()
+        self.wait_idle()
+        self.assertTrue(win.service.connected)
+        self.assertIsNotNone(win.frame)
+
+
 if __name__ == "__main__":
     unittest.main()
