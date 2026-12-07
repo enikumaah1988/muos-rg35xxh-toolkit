@@ -1,0 +1,31 @@
+# muOS Device StudioとCatalogueのオフライン試作
+
+対象はRG35XX H／Andromeda 2606.0。GUIに先行するPC用Python CLIです。今回は実機接続を行わず、ADB応答のモックと架空のCatalogue入力のみで検証しました。
+
+## 操作
+
+```text
+python tools/device-studio.py identify
+python tools/device-studio.py settings
+python tools/device-studio.py themes
+python tools/device-studio.py screenshot local-screen.png
+python tools/device-studio.py evidence local-evidence
+python tools/device-studio.py backup local-backup
+python tools/device-studio.py --serial <ADB-ID> --operate theme-picker
+python tools/device-studio.py screenshot picker.png
+python tools/device-studio.py --serial <ADB-ID> --operate key down
+python tools/device-studio.py --serial <ADB-ID> --operate key a
+python tools/device-studio.py theme-verify <選択したテーマ名>
+python tools/device-studio.py --serial <ADB-ID> --operate restore-boot local-backup --expect <起動BMPの現行SHA> <充電BMPの現行SHA>
+```
+
+- 物理ADB端末を一意に選択し、端末上のボード名を確認します。認証情報や任意の設定ファイルを収集しません。読み取り設定はハードコードした許可リストに限ります。
+- PNGは標準 `fbgrab` で一時領域に収集し、PC側で640×480とヘッダーを確認します。証跡にはシリアルを含めません。PNGはローカル保管です。
+- テーマは一覧の候補を確認し、ホーム画面から標準フロントエンドのテーマ選択モジュールを開きます。スクリーンショットで位置を確認しながら `muinput` の標準キー操作で選び、選択ファイルを再読出しして確認します。名前からの無人選択は未実装です。リストの可視順・選択位置を推定して決定入力を送らない構成です。
+- 保全は選択ファイルと起動・充電BMPの3件です。バックアップを既存フォルダーに上書きしません。復元は保全時のテーマへの標準UIでの復帰と、現在のBMPの事前ハッシュ照合を条件とし、固定のSD1マウント先の2 BMPだけを書き戻します。1ファイルずつ同一ボリューム内で置換するため、2件を一括で原子的に戻すものではありません。途中で停止した場合は、結果を再読出しし、既に更新された側を区別してから再計画してください。テーマ素材・Catalogue・任意パス・端末設定の復元は実装範囲外です。
+
+## Scrappyの偽バックエンド
+
+`catalogue-preview.py` は外部バックエンドの結果を受け取り、新規PC出力先にだけ試作ファイルを生成します。日本語 `ja-JP → ja → jp` を優先し、英語を代替とします。Andromedaのコンテンツ詳細読出しに合わせ `catalogue/<機種>/text/<項目>.txt` をUTF-8で作成し、画像は `box/<項目>.png` に配置できます。新規出力先が必要で、共有Catalogueへ接続しません。導入済みScrappyの実API、認証、日本語の取得率、複数アプリの上書き競合は未検証です。
+
+`python tools/test-offline-tools.py` の9件がPASS。端末の選択異常、ボード不一致、PNG寸法、キー許可リスト、テーマ選択を開く標準処理、保全・競合拒否・固定BMPへの置換コマンドのモック、架空バックエンドの日本語優先・代替・異常応答を含みます。実機のUSB識別・スクリーンショット・テーマ選択・復元成功、R11などの操作は未確認。正本のテーマ資産は各テーマ、共有設定と復元方針はPersonal Config、同期はCloud Syncが担当します。
