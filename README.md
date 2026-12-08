@@ -10,7 +10,7 @@ Windows PCからUSB経由でRG35XX Hを操作し、muOSのテーマ開発と実�
 
 | 状況 | 機能 |
 | --- | --- |
-| **実機で確認済み** | USB接続・端末識別、640×480の画面・ライブ表示、GUIボタンとキーボード操作、PNG保存・原寸コピー・連続取得、RGBピッカー・画素差分比較、適用中テーマ・テーマ一覧・設定の読み取り、読み取り中の停止とGUIでの切断・再接続、校正済みのCLI方向キー1遷移 |
+| **実機で確認済み** | USB接続・端末識別、640×480の画面・ライブ表示、GUIボタンとキーボード操作、画像保存・原寸コピー、端末情報の表示、読み取り中の停止とGUIでの切断・再接続、校正済みのCLI方向キー1遷移 |
 | **実機で未検証** | 入力中の強制停止やUSB切断時のキー解放、複数の実USB端末が接続された状態、下記以外の機種・OS・環境での互換性 |
 | **保留・対象外** | 標準UIによる実機テーマ切替は、起動・充電画像に影響する可能性があるため保留中です。端末への直接ファイル書き込み、テーマのインストール、BMP復元は対象外です。 |
 
@@ -35,7 +35,13 @@ $studioPython = ".\local\.venv\Scripts\python.exe"
 
 ## GUIの起動と基本操作
 
-セットアップ後は `tools\launch-device-studio.cmd` をダブルクリックするか、このファイルへのWindowsショートカットを作成すると、作業フォルダーを指定せずに起動できます。ADBがPATHにない場合は、ショートカットのリンク先に `--adb "C:\platform-tools\adb.exe"` を追加してください。ランチャーはUSBで対象端末を一意に確認できた場合にリモート操作を有効にします。Pythonから --mode device で起動する場合は既定で読み取り専用です。
+セットアップ後、以下を一度実行すると、デスクトップに専用アイコン付きの **muOS Device Studio** ショートカットが作成されます。以降はダブルクリックで起動できます。コンソールは開きません。ADBがPATHにない場合は、ショートカットのリンク先の末尾に `--adb "C:\platform-tools\adb.exe"` を追加してください。ショートカットはUSBで対象を一意に確認できた場合にリモート操作を有効にします。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\create-device-studio-shortcut.ps1
+```
+
+Pythonから `--mode device` で起動する場合は既定で読み取り専用です。
 
 ```powershell
 # モックで画面と操作を試す
@@ -48,7 +54,7 @@ $studioAdb = "C:\platform-tools\adb.exe"
 
 1. RG35XX HをUSB接続した状態で実機モードを起動すると、対象を一意に特定できた場合に自動接続します。未接続の状態からはツールバーの **接続** を押します。`rg35xx-h` と本体の画面が表示されたら、必要に応じて**ライブ表示**をオンにします。
 2. Pythonからの起動でキー操作も使う場合はGUIを閉じ、下記のコマンドで操作対象を明示して起動します。仮想コントローラーとキーボードの両方を使えます。
-3. 中断時は**操作停止**、再開時は**停止解除**、終了時は**切断**を押します。
+3. 中断・再開は**操作**メニューの**操作停止**・**停止解除**を使います。終了時はツールバーの**切断**を押します。
 
 ```powershell
 # 対象のRG35XX HだけをUSB接続した状態で実行
@@ -71,19 +77,20 @@ if ($LASTEXITCODE -ne 0 -or -not $studioSerial) { throw "USB端末を一意に�
 
 ### 画面を保存・比較する
 
-- **PNG保存**で原寸の画面を保存します。**画面コピー**で表示中の画像を原寸640×480のままクリップボードにコピーします。**連続取得**は1100 ms間隔で5枠を試行し、実機モードでは取得画像と枠ごとの結果を `local/device-data/` に保存します。
-- **比較元に設定**を押し、次の画面が表示されたら **画像比較**を押すと、差分画素数を確認できます。
-- **RGB取得**をオンにして左側の画像をクリックすると、**操作** タブに原寸のX・Y座標、RGB値、HEX値、色見本が表示されます。
-- **端末情報** タブの **テーマ一覧を読む** では適用中のテーマと一覧、**設定を読む**では対応している設定項目を表示します。
+- **画像保存**で原寸の画面を `local/device-data/` に保存します。**画像コピー**で表示中の画像を原寸640×480のままクリップボードにコピーします。
+- **端末情報**タブでは機種名、OS名、OSバージョン、解像度、適用中テーマ、言語を確認できます。
+- 連続取得、画像比較、RGB値の取得は下記のCLIを使います。
 
 ## CLIで使う
 
-以下は端末の識別、単発PNG、連続取得の例です。保存先には `local/device-data/` 内の未使用名を指定してください。
+以下は端末の識別、単発PNG、連続取得、全画面のRGB照合と色計測の例です。同じ範囲の signature を2画像で比較するとRGB完全一致を確認できます。保存先には `local/device-data/` 内の未使用名を指定してください。
 
 ```powershell
 & $studioPython -X utf8 tools/device-studio.py --adb $studioAdb identify
 & $studioPython -X utf8 tools/device-studio.py --adb $studioAdb screenshot local/device-data/screen.png
 & $studioPython -X utf8 tools/studio-workflow.py --adb $studioAdb capture-series local/device-data/series --count 5 --interval 1.1
+& $studioPython -X utf8 tools/studio-workflow.py signature local/device-data/screen.png 0 0 640 480
+& $studioPython -X utf8 tools/studio-workflow.py metrics local/device-data/screen.png 0 0 640 480
 ```
 
 短い自動操作では、現在のテーマ・描画条件で校正済みのプロファイルを指定します。次は `before` 画面から右キーを1回送り、`after` 画面を照合する例です。プロファイルの準備には [ワークフローガイド](docs/studio-workflow.md) を参照してください。

@@ -5,19 +5,36 @@ from pathlib import Path
 import sys
 from uuid import uuid4
 
-from PIL import ImageChops
-from PySide6.QtCore import QEvent, QRect, Qt, QTimer
-from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
+from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout,
-    QLabel, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QFormLayout, QLabel, QMenuBar, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
 from studio_device import Studio
 from studio_mock import MockDevice
-from studio_io import REPOSITORY, decode_screen
+from studio_io import REPOSITORY
 from studio_safety import digest
-from studio_service import CaptureSeries, Input, Read, ReadKind, Stop, StudioService
+from studio_service import Input, Read, ReadKind, Stop, StudioService
+
+
+def toolbar_icon(strokes):
+    image = QPixmap(32, 32)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.scale(2, 2)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor("#EEEEEE"))
+    pen.setWidthF(1.25)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    for stroke in strokes:
+        painter.drawPolyline([QPoint(x, y) for x, y in stroke])
+    painter.end()
+    image.setDevicePixelRatio(2)
+    return QIcon(image)
 
 
 class StudioWindow(QWidget):
@@ -34,9 +51,7 @@ class StudioWindow(QWidget):
         self.closing = False
         self.safety = "disconnected" if device is None else "ready"
         self.frame = None
-        self.display_rect = QRect()
-        self.reference = None
-        self.frames = []
+        self.info_requested = False
         self.selected_keys = []
         self.connecting = False
         self.mutation_widgets = []
@@ -66,30 +81,34 @@ class StudioWindow(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 10, 12, 8)
         outer.setSpacing(8)
-        toolbar = QGridLayout()
-        toolbar.setHorizontalSpacing(6)
+        menu_bar = QMenuBar(self)
+        menu = menu_bar.addMenu("操作")
+        self.stop_action = menu.addAction("操作停止", self.stop)
+        self.resume_action = menu.addAction("停止解除", self.resume)
+        outer.setMenuBar(menu_bar)
+
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(6)
         outer.addLayout(toolbar)
         self.connection_button = self.button("接続", self.toggle_connection)
-        self.live = QCheckBox("ライブ表示")
+        self.live = QPushButton("ライブ表示", checkable=True)
         self.live.toggled.connect(lambda enabled: self.timer.start() if enabled else self.timer.stop())
-        save = self.button("PNG保存", self.save_png)
-        self.copy_button = self.button("画面コピー", self.copy_screen)
-        self.series = self.button("連続取得", self.start_series)
-        self.reference_button = self.button("比較元に設定", self.set_reference)
-        self.compare_button = self.button("画像比較", self.compare)
-        self.picker_button = QPushButton("RGB取得", checkable=True)
-        self.picker_button.toggled.connect(self.toggle_picker)
-        self.stop_button = self.button("操作停止", self.stop)
-        self.resume_button = self.button("停止解除", self.resume)
-        for column, widget in enumerate((self.connection_button, self.live, save, self.copy_button,
-                                         self.series)):
-            toolbar.addWidget(widget, 0, column)
-        for column, widget in enumerate((self.reference_button, self.compare_button, self.picker_button,
-                                         self.stop_button, self.resume_button)):
-            toolbar.addWidget(widget, 1, column)
-        toolbar.setColumnStretch(5, 1)
-        self.read_widgets.extend((save, self.series))
-        self.frame_widgets = (self.copy_button, self.reference_button, self.compare_button, self.picker_button)
+        save = self.button("画像保存", self.save_png)
+        self.copy_button = self.button("画像コピー", self.copy_screen)
+        icons = (
+            (self.connection_button, (((4, 3), (4, 7), (12, 7), (12, 3)),
+                                      ((6, 7), (6, 10), (8, 12), (10, 10), (10, 7)), ((8, 12), (8, 14)))),
+            (self.live, (((6, 4), (12, 8), (6, 12), (6, 4)),)),
+            (save, (((8, 2), (8, 10)), ((5, 7), (8, 10), (11, 7)), ((3, 10), (3, 13), (13, 13), (13, 10)))),
+            (self.copy_button, (((6, 6), (13, 6), (13, 13), (6, 13), (6, 6)),
+                                ((3, 10), (3, 3), (10, 3)))),
+        )
+        for button, strokes in icons:
+            button.setIcon(toolbar_icon(strokes))
+            button.setMinimumSize(104, 34)
+            toolbar.addWidget(button)
+        toolbar.addStretch()
+        self.read_widgets.append(save)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -107,7 +126,7 @@ class StudioWindow(QWidget):
         self.canvas.installEventFilter(self)
         self.canvas.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         left.addWidget(self.canvas, 1)
-        self.result = QLabel("画面を取得すると、保存・コピー・比較ができます。", wordWrap=True)
+        self.result = QLabel("画面を取得すると、保存・コピーができます。", wordWrap=True)
         left.addWidget(self.result)
 
         self.tabs = QTabWidget()
@@ -164,28 +183,20 @@ class StudioWindow(QWidget):
         self.key_selection = QLabel("選択キーなし")
         right.addWidget(self.key_selection)
 
-        picker, picker_layout = self.group("RGB取得結果")
-        self.rgb_result = QLabel("RGB取得を選び、画面をクリックしてください。", wordWrap=True)
-        picker_layout.addWidget(self.rgb_result)
-        self.rgb_swatch = QLabel()
-        self.rgb_swatch.setFixedSize(52, 22)
-        picker_layout.addWidget(self.rgb_swatch)
-        right.addWidget(picker)
         right.addStretch()
 
         info_tab = QWidget()
-        info_layout = QVBoxLayout(info_tab)
+        info_layout = QFormLayout(info_tab)
+        info_layout.setVerticalSpacing(10)
+        info_layout.setContentsMargins(16, 16, 16, 16)
         self.tabs.addTab(info_tab, "端末情報")
-        self.device_label = QLabel("モックモード ｜ 合成データ" if self.service.simulated else "実機モード ｜ 未接続")
-        self.device_label.setWordWrap(True)
-        info_layout.addWidget(self.device_label)
-        self.device_info = QPlainTextEdit(readOnly=True)
-        self.device_info.setPlaceholderText("テーマ・設定は未取得")
-        for caption, kind in (("テーマ一覧を読む", ReadKind.THEMES), ("設定を読む", ReadKind.SETTINGS)):
-            button = self.button(caption, lambda _checked=False, kind=kind: self.submit(Read(kind), self.show_device_info))
-            info_layout.addWidget(button)
-            self.read_widgets.append(button)
-        info_layout.addWidget(self.device_info, 1)
+        self.info_values = {}
+        for key, caption in (("board", "機種名"), ("os_name", "OS名"), ("os_version", "OSバージョン"),
+                             ("resolution", "解像度"), ("theme", "適用中テーマ"), ("language", "言語")):
+            label = QLabel("—", wordWrap=True)
+            self.info_values[key] = label
+            info_layout.addRow(caption, label)
+        self.tabs.currentChanged.connect(self.refresh_device_info)
 
         log_tab = QWidget()
         log_layout = QVBoxLayout(log_tab)
@@ -224,15 +235,9 @@ class StudioWindow(QWidget):
         QTimer.singleShot(0, self.fit_to_work_area)
 
     def eventFilter(self, watched, event):
-        if watched is self.canvas:
-            if event.type() == QEvent.Type.Resize:
-                self.show_frame()
-            elif (event.type() == QEvent.Type.MouseButtonPress and self.picker_button.isChecked()
-                  and event.button() == Qt.MouseButton.LeftButton):
-                self.pick_colour(event.position().toPoint())
-                return True
+        if watched is self.canvas and event.type() == QEvent.Type.Resize:
+            self.show_frame()
         return super().eventFilter(watched, event)
-
 
     def group(self, title):
         box = QGroupBox(title)
@@ -248,18 +253,12 @@ class StudioWindow(QWidget):
 
     def show_frame(self):
         if self.frame is None:
-            self.display_rect = QRect()
             self.canvas.setText("画面未取得")
             return
         pixmap = QPixmap()
         pixmap.loadFromData(self.frame)
-        area = self.canvas.contentsRect()
-        scaled = pixmap.scaled(area.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                               Qt.TransformationMode.SmoothTransformation)
-        self.display_rect = QRect(area.x() + (area.width() - scaled.width()) // 2,
-                                  area.y() + (area.height() - scaled.height()) // 2,
-                                  scaled.width(), scaled.height())
-        self.canvas.setPixmap(scaled)
+        self.canvas.setPixmap(pixmap.scaled(self.canvas.contentsRect().size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                           Qt.TransformationMode.SmoothTransformation))
 
     def copy_screen(self):
         if self.frame is not None:
@@ -271,23 +270,6 @@ class StudioWindow(QWidget):
             else:
                 self.result.setText("クリップボードにコピーできませんでした。")
 
-    def toggle_picker(self, enabled):
-        self.canvas.setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor)
-        if enabled:
-            self.tabs.setCurrentIndex(0)
-
-    def pick_colour(self, point):
-        rect = self.display_rect
-        if self.frame is None or not rect.contains(point):
-            return
-        with decode_screen(self.frame) as image:
-            x = (point.x() - rect.x()) * image.width // rect.width()
-            y = (point.y() - rect.y()) * image.height // rect.height()
-            red, green, blue = image.getpixel((x, y))
-        color = f"#{red:02X}{green:02X}{blue:02X}"
-        self.rgb_result.setText(f"X: {x}  Y: {y} ｜ RGB: {red}, {green}, {blue} ｜ {color}")
-        self.rgb_swatch.setStyleSheet(f"background-color: {color}; border: 1px solid #778796;")
-
     def update_controls(self):
         stopped = self.service.cancelled.is_set()
         idle = (self.pending is None or self.callback == self.silent_frame) and not self.closing
@@ -297,14 +279,13 @@ class StudioWindow(QWidget):
             widget.setEnabled(writable)
         for widget in self.read_widgets:
             widget.setEnabled(idle and connected and not stopped)
-        for widget in self.frame_widgets:
-            widget.setEnabled(self.frame is not None and connected)
+        self.copy_button.setEnabled(self.frame is not None and connected)
         self.hold.setEnabled(writable and self.combination.isChecked())
         self.send_keys.setEnabled(writable and bool(self.selected_keys))
         self.connection_button.setEnabled(self.can_connect and idle and not stopped)
         self.connection_button.setText("切断" if connected else "接続")
-        self.stop_button.setEnabled((connected or self.connecting) and not stopped)
-        self.resume_button.setEnabled(self.can_connect and idle and stopped)
+        self.stop_action.setEnabled((connected or self.connecting) and not stopped)
+        self.resume_action.setEnabled(self.can_connect and idle and stopped)
         self.live.setEnabled(connected and not stopped and not self.closing)
         labels = {"ready": "操作可能", "state_unknown": "状態不明・入力禁止",
                   "recovery_only": "復旧専用", "disconnected": "未接続",
@@ -330,22 +311,24 @@ class StudioWindow(QWidget):
 
     def connection_finished(self, result):
         if self.service.connected:
-            if not self.service.simulated:
-                self.device_label.setText(f"実機モード ｜ USB接続済み ｜ {result.target['board']}")
+            board = result.target["board"]
+            name = {"rg35xx-h": "RG35XX H", "mock": "モック"}.get(board, board)
+            self.info_values["board"].setText(name)
             self.submit(Read(ReadKind.SCREEN))
         else:
             self.clear_view()
 
+    def refresh_device_info(self, _index=None):
+        if self.tabs.currentIndex() == 1 and self.service.connected and not self.info_requested:
+            if self.submit(Read(ReadKind.STATUS), self.show_device_info):
+                self.info_requested = True
+
     def clear_view(self):
-        if not self.service.simulated:
-            self.device_label.setText("実機モード ｜ 未接続")
-        self.frame = self.reference = None
-        self.frames = []
-        self.device_info.clear()
-        self.result.setText("画面を取得すると、保存・コピー・比較ができます。")
-        self.rgb_result.setText("RGB取得を選び、画面をクリックしてください。")
-        self.rgb_swatch.setStyleSheet("")
-        self.picker_button.setChecked(False)
+        self.frame = None
+        self.info_requested = False
+        for label in self.info_values.values():
+            label.setText("—")
+        self.result.setText("画面を取得すると、保存・コピーができます。")
         self.live.setChecked(False)
         self.timer.stop()
         self.clear_keys()
@@ -383,6 +366,7 @@ class StudioWindow(QWidget):
                 self.note(f"証跡の保存に失敗 [{result.run_id[:8]}]")
             if result.frame is not None and result.frame != self.frame:
                 self.frame = result.frame
+                self.info_values["resolution"].setText("640×480")
                 self.show_frame()
             if not result.ok:
                 self.note(f"操作に失敗しました [{result.code}] {result.run_id[:8]}")
@@ -398,10 +382,13 @@ class StudioWindow(QWidget):
                     self.note(f"{result.operation} 完了 [{result.code}] {result.run_id[:8]}"
                               f" ｜ 確認 {result.confirmed_steps} 件 ｜ {result.elapsed_ms} ms")
                 if background and had_frame and self.safety == previous_safety and not self.closing:
+                    self.refresh_device_info()
                     return
         self.update_controls()
         if self.closing:
             self.close()
+        else:
+            self.refresh_device_info()
 
     def clear_keys(self):
         self.selected_keys.clear()
@@ -446,45 +433,10 @@ class StudioWindow(QWidget):
         pass
 
     def show_device_info(self, result):
-        if result.operation == ReadKind.THEMES.value:
-            data = result.value
-            lines = [f"適用中: {data['active']}", "インストール済み", *data["themes"]]
-        else:
-            labels = {
-                "theme": "適用中のテーマ", "font": "フォント設定", "footer-glyph": "下部アイコンのサイズ",
-                "power-confirmation-bypass": "電源操作の確認省略", "colour-mode": "色温度の切替モード",
-                "colour-sunrise": "日の出時の色温度", "colour-sunset": "日の入り時の色温度",
-                "colour-sunrise-time": "日の出の設定時刻", "colour-sunset-time": "日の入りの設定時刻",
-            }
-            lines = [f"{labels.get(name, name)}: {value}" for name, value in result.value.items()]
-        self.device_info.setPlainText("\n".join(lines))
-
-    def start_series(self):
-        if self.service.simulated:
-            self.submit(CaptureSeries(), self.series_finished)
-        else:
-            output = REPOSITORY / "local" / "device-data" / f"series-{uuid4().hex}"
-            self.submit(CaptureSeries(interval=1.1, output=output),
-                        lambda result: self.series_finished(result, output))
-
-    def series_finished(self, result, output=None):
-        self.frames = result.value
-        location = "メモリ" if output is None else output.name
-        self.result.setText(f"連続取得 {len(self.frames)}/5 枚（{location}）")
-
-    def set_reference(self):
-        self.reference = self.frame
-        self.result.setText("比較元を設定しました。")
-
-    def compare(self):
-        if self.reference is None or self.frame is None:
-            self.result.setText("先に比較元を設定してください。")
-            return
-        with decode_screen(self.reference) as reference, decode_screen(self.frame) as current:
-            diff = ImageChops.difference(reference, current)
-            pixels = diff.get_flattened_data() if hasattr(diff, "get_flattened_data") else diff.getdata()
-            changed = sum(pixel != (0, 0, 0) for pixel in pixels)
-        self.result.setText(f"差分 {changed:,} / 307,200 px")
+        name, _, version = result.value.get("os", "").partition(" ")
+        for key, value in (("os_name", name), ("os_version", version),
+                           ("theme", result.value.get("theme")), ("language", result.value.get("language"))):
+            self.info_values[key].setText(value or "—")
 
     def stop(self):
         self.timer.stop()
@@ -523,6 +475,7 @@ def main():
     if args.operate and (args.mode != "device" or not args.serial):
         parser.error("--operate には --mode device と --serial が必要です")
     app = QApplication(sys.argv[:1])
+    app.setWindowIcon(QIcon(str(Path(__file__).with_name("device-studio.ico"))))
     if args.preview and args.mode != "mock":
         parser.error("プレビューはモックモードのみ利用できます")
     if args.mode == "mock":

@@ -10,9 +10,11 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer
+from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
+
+from studio_io import decode_screen
 
 spec = importlib.util.spec_from_file_location("gui", Path(__file__).with_name("device-studio-gui.py"))
 gui = importlib.util.module_from_spec(spec)
@@ -40,18 +42,21 @@ class GuiTest(unittest.TestCase):
     def wait_idle(self):
         self.wait_for(lambda: self.window.pending is None)
 
-    def test_keyboard_and_comparison(self):
+    def test_toolbar_menu_and_device_info(self):
         win = self.window
-        win.set_reference()
-        QTest.keyClick(win, Qt.Key.Key_Down)
+        self.assertEqual([button.text() for button in win.findChildren(QPushButton)
+                          if not win.scroll.isAncestorOf(button)],
+                         ["切断", "ライブ表示", "画像保存", "画像コピー"])
+        win.stop_action.trigger()
+        self.assertTrue(win.service.cancelled.is_set())
+        win.resume_action.trigger()
+        self.assertFalse(win.service.cancelled.is_set())
+        win.tabs.setCurrentIndex(1)
         self.wait_idle()
-        self.assertEqual(win.device.cursor, 1)
-        win.compare()
-        self.assertNotIn("差分 0 /", win.result.text())
-        QTest.keyClick(win, Qt.Key.Key_Up)
-        self.wait_idle()
-        win.compare()
-        self.assertIn("差分 0 /", win.result.text())
+        self.assertEqual(len(win.info_values), 6)
+        self.assertEqual(win.info_values["resolution"].text(), "640×480")
+        self.assertEqual(win.info_values["theme"].text(), win.device.theme)
+        self.assertEqual(win.info_values["os_name"].text(), "—")
 
     def test_clipboard_keeps_original_pixels(self):
         win = self.window
@@ -61,35 +66,11 @@ class GuiTest(unittest.TestCase):
             self.assertIn("コピーできませんでした", win.result.text())
             self.skipTest("実行セッションではWindows共有クリップボードを利用できません")
         self.assertEqual((clipboard_image.width(), clipboard_image.height()), (640, 480))
-        with gui.decode_screen(win.frame) as frame:
+        with decode_screen(win.frame) as frame:
             self.assertEqual(clipboard_image.pixelColor(80, 30).getRgb()[:3], frame.getpixel((80, 30)))
 
-    def test_picker_at_scaled_size(self):
+    def test_save_png(self):
         win = self.window
-        win.resize(990, 650)
-        self.app.processEvents()
-        win.picker_button.click()
-        rect = win.display_rect
-        self.assertAlmostEqual(rect.width() / rect.height(), 4 / 3, places=2)
-        point = QPoint(rect.x() + rect.width() // 8, rect.y() + rect.height() // 16)
-        x = (point.x() - rect.x()) * 640 // rect.width()
-        y = (point.y() - rect.y()) * 480 // rect.height()
-        with gui.decode_screen(win.frame) as frame:
-            red, green, blue = frame.getpixel((x, y))
-        QTest.mouseClick(win.canvas, Qt.MouseButton.LeftButton, pos=point)
-        self.assertIn(f"X: {x}  Y: {y}", win.rgb_result.text())
-        self.assertIn(f"#{red:02X}{green:02X}{blue:02X}", win.rgb_result.text())
-        last = win.rgb_result.text()
-        win.pick_colour(QPoint(rect.left() - 1, rect.top()))
-        self.assertEqual(win.rgb_result.text(), last)
-
-    def test_capture_series_and_png(self):
-        win = self.window
-        win.series.click()
-        self.wait_idle()
-        self.assertFalse(win.timer.isActive())
-        self.assertEqual(len(win.frames), 5)
-        self.assertTrue(win.series.isEnabled())
         with TemporaryDirectory() as directory:
             png = Path(directory) / "mock.png"
             with patch.object(gui.QFileDialog, "getSaveFileName", return_value=(str(png), "")):
@@ -237,7 +218,7 @@ class GuiTest(unittest.TestCase):
         disconnected.show()
         self.app.processEvents()
         self.assertFalse(disconnected.copy_button.isEnabled())
-        self.assertEqual(disconnected.device_info.toPlainText(), "")
+        self.assertTrue(all(label.text() == "—" for label in disconnected.info_values.values()))
         self.assertTrue(all(not button.isEnabled() for button in disconnected.mutation_widgets))
         self.assertIn("未接続", disconnected.safety_label.text())
         self.assertEqual(disconnected.service.execute(Input(("a",), "0" * 64)).code, "disconnected")
@@ -273,8 +254,8 @@ class GuiTest(unittest.TestCase):
         self.assertIsNone(win.frame)
         self.assertFalse(win.copy_button.isEnabled())
         win.stop()
-        self.assertTrue(win.resume_button.isEnabled())
-        win.resume_button.click()
+        self.assertTrue(win.resume_action.isEnabled())
+        win.resume_action.trigger()
         win.connection_button.click()
         self.wait_idle()
         self.assertTrue(win.service.connected)
