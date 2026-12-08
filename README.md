@@ -4,13 +4,13 @@ Windows PCからUSB経由でRG35XX Hを操作し、muOSのテーマ開発と実�
 
 ![Device Studioの現行モックGUI。接続状態、640×480の合成画面、キャプチャ操作、仮想コントローラーを表示](docs/device-studio-readme.png)
 
-*現行GUIのモック画面です。表示内容はサンプルです。テーマ切替や状態復元のボタンはモック用です。*
+*現行GUIのモック画面です。表示内容はサンプルです。*
 
 ## できること
 
 | 状況 | 機能 |
 | --- | --- |
-| **実機で確認済み** | USB接続・端末識別、640×480の画面・ライブ表示、9キーのGUIボタンとキーボード操作、PNG保存・連続取得、RGB・画素差分比較、適用中テーマ・テーマ一覧・設定の読み取り、読み取り中の停止とGUIでの切断・再接続、校正済みのCLI方向キー1遷移 |
+| **実機で確認済み** | USB接続・端末識別、640×480の画面・ライブ表示、GUIボタンとキーボード操作、画像保存・原寸コピー、端末情報の表示、読み取り中の停止とGUIでの切断・再接続、校正済みのCLI方向キー1遷移 |
 | **実機で未検証** | 入力中の強制停止やUSB切断時のキー解放、複数の実USB端末が接続された状態、下記以外の機種・OS・環境での互換性 |
 | **保留・対象外** | 標準UIによる実機テーマ切替は、起動・充電画像に影響する可能性があるため保留中です。端末への直接ファイル書き込み、テーマのインストール、BMP復元は対象外です。 |
 
@@ -35,6 +35,14 @@ $studioPython = ".\local\.venv\Scripts\python.exe"
 
 ## GUIの起動と基本操作
 
+セットアップ後、以下を一度実行すると、デスクトップに専用アイコン付きの **muOS Device Studio** ショートカットが作成されます。以降はダブルクリックで起動できます。コンソールは開きません。ADBがPATHにない場合は、ショートカットのリンク先の末尾に `--adb "C:\platform-tools\adb.exe"` を追加してください。ショートカットはUSBで対象を一意に確認できた場合にリモート操作を有効にします。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\create-device-studio-shortcut.ps1
+```
+
+Pythonから `--mode device` で起動する場合は既定で読み取り専用です。
+
 ```powershell
 # モックで画面と操作を試す
 & $studioPython -X utf8 tools/device-studio-gui.py --mode mock
@@ -44,9 +52,9 @@ $studioAdb = "C:\platform-tools\adb.exe"
 & $studioPython -X utf8 tools/device-studio-gui.py --mode device --adb $studioAdb
 ```
 
-1. 実機モードではRG35XX HをUSB接続し、**接続確認**を押します。`rg35xx-h` と本体の画面が表示されたら、必要に応じて**ライブ表示**をオンにします。
-2. キー操作も使う場合はGUIを閉じ、下記のコマンドで操作対象を明示して起動し、**接続確認**を押します。仮想コントローラーとキーボードの両方を使えます。
-3. 中断時は**操作停止**、再開時は**停止解除**、終了時は**切断**を押します。
+1. RG35XX HをUSB接続した状態で実機モードを起動すると、対象を一意に特定できた場合に自動接続します。未接続の状態からはツールバーの **接続** を押します。`rg35xx-h` と本体の画面が表示されたら、必要に応じて**ライブ表示**をオンにします。
+2. Pythonからの起動でキー操作も使う場合はGUIを閉じ、下記のコマンドで操作対象を明示して起動します。仮想コントローラーとキーボードの両方を使えます。
+3. 中断・再開は**操作**メニューの**操作停止**・**停止解除**を使います。終了時はツールバーの**切断**を押します。
 
 ```powershell
 # 対象のRG35XX HだけをUSB接続した状態で実行
@@ -60,22 +68,29 @@ if ($LASTEXITCODE -ne 0 -or -not $studioSerial) { throw "USB端末を一意に�
 | ↑ ↓ ← → | 方向キー |
 | Z / X | A / B |
 | A / S | X / Y |
-| Esc | Menu |
+| Esc | MENU |
+| F1 / F2 | L1 / L2 |
+| F3 / F4 | R1 / R2 |
+| F5 / F6 | SELECT / START |
+
+画面のコントローラーは15キーです。「長押し・同時押し」で1〜3キーを選び、30〜1000 msの保持時間を設定して送信できます。
 
 ### 画面を保存・比較する
 
-- **PNG 保存**で原寸の画面を1枚保存します。**連続取得（5枚）**では1100 ms間隔で5枠を試行し、取得画像と枠ごとの結果を実機モードでは `local/device-data/` に保存します。
-- **比較元に設定**を押し、次の画面が表示されたら **RGB 比較**を押します。差分画素数と座標 `(0, 100)` のRGB値を確認できます。
-- **テーマ一覧を読む**では適用中のテーマと一覧、**設定を読む**では対応している設定項目を表示します。
+- **画像保存**で原寸の画面を `local/device-data/` に保存します。**画像コピー**で表示中の画像を原寸640×480のままクリップボードにコピーします。
+- **端末情報**タブでは機種名、OS名、OSバージョン、解像度、適用中テーマ、言語を確認できます。
+- 連続取得、画像比較、RGB値の取得は下記のCLIを使います。
 
 ## CLIで使う
 
-以下は端末の識別、単発PNG、連続取得の例です。保存先には `local/device-data/` 内の未使用名を指定してください。
+以下は端末の識別、単発PNG、連続取得、全画面のRGB照合と色計測の例です。同じ範囲の signature を2画像で比較するとRGB完全一致を確認できます。保存先には `local/device-data/` 内の未使用名を指定してください。
 
 ```powershell
 & $studioPython -X utf8 tools/device-studio.py --adb $studioAdb identify
 & $studioPython -X utf8 tools/device-studio.py --adb $studioAdb screenshot local/device-data/screen.png
 & $studioPython -X utf8 tools/studio-workflow.py --adb $studioAdb capture-series local/device-data/series --count 5 --interval 1.1
+& $studioPython -X utf8 tools/studio-workflow.py signature local/device-data/screen.png 0 0 640 480
+& $studioPython -X utf8 tools/studio-workflow.py metrics local/device-data/screen.png 0 0 640 480
 ```
 
 短い自動操作では、現在のテーマ・描画条件で校正済みのプロファイルを指定します。次は `before` 画面から右キーを1回送り、`after` 画面を照合する例です。プロファイルの準備には [ワークフローガイド](docs/studio-workflow.md) を参照してください。
@@ -90,7 +105,7 @@ if ($LASTEXITCODE -ne 0 -or -not $studioSerial) { throw "USB端末を一意に�
 | --- | --- |
 | GUIを起動できない | リポジトリのルートで `$studioPython` を使い、同じ仮想環境にライブラリを入れているか確認します。 |
 | 実機を検出できない | ADBのパス、データ通信対応ケーブル、USBドライバーを確認します。`& $studioAdb devices -l` で対象が `device` になるようにし、ほかのUSB端末を外します。 |
-| キーが効かない | GUIのフォーカス、`--serial` と `--operate`、接続・停止状態を確認します。画面が古い場合はライブ表示などで更新します。「状態不明」が表示された場合は読み取りで状態を確認します。 |
+| キーが効かない | GUIのフォーカスと接続・停止状態を確認します。Pythonから起動した場合は `--serial` と `--operate` を確認します。画面が古い場合はライブ表示などで更新します。「状態不明」が表示された場合は読み取りで状態を確認します。 |
 | 保存や自動操作が失敗する | 保存先はGit管理外の `local/device-data/` に新規名で指定します。画面照合が失敗した場合は現在画面とプロファイルの適用条件を確認します。 |
 
 ## 詳細情報とライセンス

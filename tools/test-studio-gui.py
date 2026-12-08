@@ -14,6 +14,8 @@ from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
+from studio_io import decode_screen
+
 spec = importlib.util.spec_from_file_location("gui", Path(__file__).with_name("device-studio-gui.py"))
 gui = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gui)
@@ -29,7 +31,7 @@ class GuiTest(unittest.TestCase):
         self.window.show()
         self.app.processEvents()
         self.addCleanup(self.window.close)
-        self.wait_idle()
+        self.wait_for(lambda: self.window.frame is not None and self.window.pending is None)
 
     def wait_for(self, predicate, seconds=5):
         until = time.monotonic() + seconds
@@ -40,36 +42,35 @@ class GuiTest(unittest.TestCase):
     def wait_idle(self):
         self.wait_for(lambda: self.window.pending is None)
 
-    def test_keyboard_theme_and_restore(self):
+    def test_toolbar_menu_and_device_info(self):
         win = self.window
-        initial = win.device.screenshot()
-        win.save_state()
+        self.assertEqual([button.text() for button in win.findChildren(QPushButton)
+                          if not win.scroll.isAncestorOf(button)],
+                         ["切断", "ライブ表示", "画像保存", "画像コピー"])
+        win.stop_action.trigger()
+        self.assertTrue(win.service.cancelled.is_set())
+        win.resume_action.trigger()
+        self.assertFalse(win.service.cancelled.is_set())
+        win.tabs.setCurrentIndex(1)
         self.wait_idle()
-        win.set_reference()
-        QTest.keyClick(win, Qt.Key.Key_Down)
-        self.wait_idle()
-        self.assertEqual(win.device.cursor, 1)
-        win.theme.setCurrentText("Sample Light")
-        self.wait_idle()
-        win.compare()
-        self.assertNotIn("差分 0 /", win.result.text())
-        win.restore_button.click()
-        self.wait_idle()
-        self.assertEqual(win.device.screenshot(), initial)
-        win.compare()
-        self.assertIn("差分 0 /", win.result.text())
-        win.scenario()
-        self.wait_idle()
-        self.assertIn("シナリオ成功", win.log.toPlainText())
-        self.assertEqual(win.device.screenshot(), initial)
+        self.assertEqual(len(win.info_values), 6)
+        self.assertEqual(win.info_values["resolution"].text(), "640×480")
+        self.assertEqual(win.info_values["theme"].text(), win.device.theme)
+        self.assertEqual(win.info_values["os_name"].text(), "—")
 
-    def test_capture_series_and_png(self):
+    def test_clipboard_keeps_original_pixels(self):
         win = self.window
-        win.series.click()
-        self.wait_idle()
-        self.assertFalse(win.timer.isActive())
-        self.assertEqual(len(win.frames), 5)
-        self.assertTrue(win.series.isEnabled())
+        win.copy_button.click()
+        clipboard_image = self.app.clipboard().image()
+        if self.app.platformName() == "windows" and clipboard_image.isNull():
+            self.assertIn("コピーできませんでした", win.result.text())
+            self.skipTest("実行セッションではWindows共有クリップボードを利用できません")
+        self.assertEqual((clipboard_image.width(), clipboard_image.height()), (640, 480))
+        with decode_screen(win.frame) as frame:
+            self.assertEqual(clipboard_image.pixelColor(80, 30).getRgb()[:3], frame.getpixel((80, 30)))
+
+    def test_save_png(self):
+        win = self.window
         with TemporaryDirectory() as directory:
             png = Path(directory) / "mock.png"
             with patch.object(gui.QFileDialog, "getSaveFileName", return_value=(str(png), "")):
@@ -86,6 +87,8 @@ class GuiTest(unittest.TestCase):
             ("left", Qt.Key.Key_Left), ("right", Qt.Key.Key_Right),
             ("a", Qt.Key.Key_Z), ("b", Qt.Key.Key_X),
             ("x", Qt.Key.Key_A), ("y", Qt.Key.Key_S), ("menu", Qt.Key.Key_Escape),
+            ("l1", Qt.Key.Key_F1), ("l2", Qt.Key.Key_F2), ("r1", Qt.Key.Key_F3),
+            ("r2", Qt.Key.Key_F4), ("select", Qt.Key.Key_F5), ("start", Qt.Key.Key_F6),
         )
         with patch.object(win.device, "tap", wraps=win.device.tap) as tap:
             for key, shortcut in bindings:
@@ -130,13 +133,24 @@ class GuiTest(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(available.contains(win.frameGeometry()), win.frameGeometry())
         buttons = win.scroll.widget().findChildren(QPushButton)
-        self.assertGreaterEqual(len(buttons), 16)
+        buttons = [button for button in buttons if button.isVisible()]
+        self.assertEqual(len(buttons), 16)
         for button in buttons:
             win.scroll.ensureWidgetVisible(button, 0, 0)
             viewport = win.scroll.viewport()
             self.assertTrue(viewport.rect().contains(button.mapTo(viewport, button.rect().center())),
                             button.text())
 
+
+    def test_live_frames_do_not_toggle_controls(self):
+        win = self.window
+        button = win.findChild(QPushButton, "controller_down")
+        with patch.object(win, "update_controls", wraps=win.update_controls) as update:
+            win.live_frame()
+            self.assertTrue(button.isEnabled())
+            self.wait_idle()
+            self.assertTrue(button.isEnabled())
+            update.assert_not_called()
 
     def test_busy_live_read_drops_input_and_keeps_qt_responsive(self):
         win = self.window
@@ -203,9 +217,9 @@ class GuiTest(unittest.TestCase):
         self.addCleanup(disconnected.close)
         disconnected.show()
         self.app.processEvents()
-        self.assertFalse(disconnected.theme.isEnabled())
-        self.assertEqual(disconnected.theme.count(), 0)
-        self.assertFalse(disconnected.restore_button.isEnabled())
+        self.assertFalse(disconnected.copy_button.isEnabled())
+        self.assertTrue(all(label.text() == "—" for label in disconnected.info_values.values()))
+        self.assertTrue(all(not button.isEnabled() for button in disconnected.mutation_widgets))
         self.assertIn("未接続", disconnected.safety_label.text())
         self.assertEqual(disconnected.service.execute(Input(("a",), "0" * 64)).code, "disconnected")
 
@@ -238,10 +252,10 @@ class GuiTest(unittest.TestCase):
         self.wait_idle()
         self.assertFalse(win.service.connected)
         self.assertIsNone(win.frame)
-        self.assertFalse(win.theme.isEnabled())
+        self.assertFalse(win.copy_button.isEnabled())
         win.stop()
-        self.assertTrue(win.resume_button.isEnabled())
-        win.resume_button.click()
+        self.assertTrue(win.resume_action.isEnabled())
+        win.resume_action.trigger()
         win.connection_button.click()
         self.wait_idle()
         self.assertTrue(win.service.connected)

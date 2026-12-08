@@ -373,8 +373,10 @@ class StudioService:
         if kind is ReadKind.IDENTIFY:
             result.value = result.target["board"]
         elif kind is ReadKind.STATUS:
-            result.value = {"theme": self.active_theme(), "themes": self.theme_names()}
-            result.frame = self.capture()
+            result.value = {"theme": self.active_theme()}
+            if not self.simulated:
+                environment = self.device.screen_environment()
+                result.value.update({key: environment[key] for key in ("os", "language") if key in environment})
         elif kind is ReadKind.SCREEN:
             result.frame = self.capture()
             if output is not None:
