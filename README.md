@@ -93,6 +93,12 @@ if ($LASTEXITCODE -ne 0 -or -not $studioSerial) { throw "USB端末を一意に�
 & $studioPython -X utf8 tools/studio-workflow.py metrics local/device-data/screen.png 0 0 640 480
 ```
 
+画面を確認してから十字キーを一度送る場合は `tap` を使います。GUIの起動は不要です。前後の原寸PNGと実行結果を指定ディレクトリに保存します。
+
+```powershell
+& $studioPython -X utf8 tools/device-studio.py --adb $studioAdb --serial $studioSerial --operate tap right local/device-data/tap-right
+```
+
 短い自動操作では、現在のテーマ・描画条件で校正済みのプロファイルを指定します。次は `before` 画面から右キーを1回送り、`after` 画面を照合する例です。プロファイルの準備には [ワークフローガイド](docs/studio-workflow.md) を参照してください。
 
 ```powershell
