@@ -15,7 +15,7 @@ from studio_environment import DISPLAY, LANGUAGE, read_environment
 from studio_io import Deadline
 from studio_flow import image_hash
 from studio_safety import Operations, SafetyState, StudioError, digest, drawing_conditions, fingerprint, restoration_identity
-from studio_service import Input, Read, ReadKind, Recovery, RecoveryKind, Scenario, Stop, StudioService, Theme
+from studio_service import Input, Read, ReadKind, Recovery, RecoveryKind, Scenario, Stop, StudioService, Tap, Theme
 
 
 class Adb:
@@ -70,6 +70,57 @@ def png(mode="RGBA", size=(640, 480)):
 
 
 class HardwareTest(unittest.TestCase):
+    def test_tap_records_different_frames_and_does_not_retry_timed_out_input(self):
+        adb = Adb()
+        before, after = png("RGB"), png("RGBA")
+        sent = []
+        timeout = False
+
+        def runner(args, **options):
+            command = args[-1]
+            if "pidof muinput" in command:
+                sent.append(command)
+                self.assertLessEqual(options["timeout"], 12)
+                if timeout:
+                    raise TimeoutExpired(args, options["timeout"])
+            elif "fbgrab" in command:
+                adb.payload = base64.b64encode(after if sent else before)
+            elif "boot_id" in command:
+                adb.payload = b"12345678-1234-5678-abcd-123456789abc"
+            else:
+                adb.payload = b"rg35xx-h"
+            return adb(args, **options)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = SafetyState(root / "ledger.json", serial="unit")
+            with (patch.object(SafetyState, "for_device", return_value=state),
+                  patch("studio_service.private_output", side_effect=lambda path: path)):
+                device = Studio(serial="unit", runner=runner, allow_keys=True)
+                service = StudioService(device, Operations(device, state, authorised=True))
+                result = service.execute(Tap("right", root / "tap"))
+                self.assertTrue(result.ok)
+                self.assertEqual(result.confirmed_steps, 1)
+                self.assertEqual((root / "tap" / "before.png").read_bytes(), before)
+                self.assertEqual((root / "tap" / "after.png").read_bytes(), after)
+                self.assertEqual(result.image_sha256, [digest(before), digest(after)])
+                self.assertIn("right 1", sent[0])
+                self.assertIn("right 0", sent[0])
+                self.assertIn("sleep 0.120", sent[0])
+                self.assertEqual(service.execute(Tap("a", root / "invalid")).confirmed_steps, 0)
+                self.assertEqual(len(sent), 1)
+
+                timeout = True
+                result = service.execute(Tap("right", root / "timeout"))
+                self.assertEqual(result.code, "input_uncertain")
+                self.assertEqual(result.confirmed_steps, 0)
+                self.assertEqual(state.read()["pending"]["risk"], "limited_keys")
+                self.assertEqual(len(sent), 2)
+                self.assertFalse((root / "timeout" / "after.png").exists())
+                reopened = StudioService(device, Operations(device, state, authorised=True))
+                self.assertEqual(reopened.execute(Tap("right", root / "blocked")).code, "state_unknown")
+                self.assertEqual(len(sent), 2)
+
     def test_usb_marker_optional_and_network_may_coexist(self):
         for marker in (b"", b" usb:1-1"):
             with self.subTest(marker=marker):

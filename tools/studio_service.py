@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import studio_device as backend
 from studio_flow import Flow, capture_frames
-from studio_io import REPOSITORY, private_output
+from studio_io import Deadline, REPOSITORY, private_output
 from studio_safety import Operations, SafetyState, StudioError, digest, fingerprint
 
 
@@ -40,6 +40,15 @@ class Input:
     screen_sha256: str
     hold_ms: int = 120
     use_displayed_frame: bool = False
+
+
+DIRECTIONS = ("up", "down", "left", "right")
+
+
+@dataclass(frozen=True)
+class Tap:
+    key: str
+    output: Path
 
 
 @dataclass(frozen=True)
@@ -95,7 +104,7 @@ class Stop:
     resume: bool = False
 
 
-Request = Read | Input | Theme | Scenario | CaptureSeries | Backup | Recovery | Stop
+Request = Read | Input | Tap | Theme | Scenario | CaptureSeries | Backup | Recovery | Stop
 
 
 @dataclass
@@ -306,7 +315,7 @@ class StudioService:
         if self.audit_directory is not None:
             paths.append(self.audit_directory / "operation.json")
         try:
-            if self.audit and isinstance(request, (Input, Theme, Scenario, Recovery)):
+            if self.audit and isinstance(request, (Input, Tap, Theme, Scenario, Recovery)):
                 paths.append(private_output(REPOSITORY / "local" / "device-data" / f"run-{result.run_id}.json"))
             if paths and result.evidence_code == "not_requested":
                 result.evidence_code = "saved"
@@ -347,6 +356,8 @@ class StudioService:
                 check_frame = lambda: self.require_displayed_frame(request.screen_sha256)
             self.manual(lambda: self.press(request.keys, request.hold_ms), request.screen_sha256, result,
                         limited_keys=limited_keys, check_frame=check_frame)
+        elif isinstance(request, Tap):
+            self.tap(request, result)
         elif isinstance(request, (Theme, Scenario)):
             self.run_workflow(request, result, navigation=navigation)
         elif isinstance(request, Backup):
@@ -419,6 +430,28 @@ class StudioService:
 
     def press(self, keys, hold_ms):
         self.device.press(keys, hold_ms)
+
+    def tap(self, request, result):
+        if request.key not in DIRECTIONS:
+            raise ValueError("単発操作に対応しているのは方向キーだけです")
+        if not self.limited_keys_allowed():
+            raise StudioError("permission_required", "単発操作には USB 端末の指定と操作許可が必要です")
+        data = self.operations.ready(limited_keys=True)
+        output = self.output(request.output)
+        output.mkdir()
+        self.audit_directory = output
+        deadline = Deadline.start(12, self.cancelled.is_set)
+        with self.device.time_budget(deadline):
+            before = self.capture()
+            (output / "before.png").write_bytes(before)
+            result.image_sha256.append(digest(before))
+            deadline.remaining()
+            with self.operations.operation("limited_keys", data=data):
+                self.press((request.key,), 120)
+            result.confirmed_steps = 1
+            after = self.capture()
+            (output / "after.png").write_bytes(after)
+            result.frame = after
 
     def require_displayed_frame(self, expected):
         if self.displayed_frame is not None:

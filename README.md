@@ -64,6 +64,14 @@ $studioAdb = "C:\platform-tools\adb.exe"  # ADBの実際の展開先に合わせ
 & $studioPython -X utf8 tools/studio-workflow.py metrics local/device-data/screen.png 0 0 640 480
 ```
 
+画面を確認してから十字キーを一度送る場合は `tap` を使います。方向キーを120 ms押して解放し、前後の原寸PNGと実行結果を新規ディレクトリに保存します。
+
+```powershell
+$studioSerial = & $studioAdb -d get-serialno
+if ($LASTEXITCODE -ne 0 -or -not $studioSerial) { throw "USB端末を一意に確認できません" }
+& $studioPython -X utf8 tools/device-studio.py --adb $studioAdb --serial $studioSerial --operate tap right local/device-data/tap-right
+```
+
 校正済みの短い方向キー操作もCLIで実行できます。対象を明示して画面の遷移前後を照合する手順は [自動操作と画面校正](docs/studio-integration.md#cli-の短い自動操作) を参照してください。
 
 ## 制限とトラブルシューティング
